@@ -1,0 +1,990 @@
+#!/usr/bin/python3
+# -*- coding: utf-8 -*-
+"""
+MasterPi Dual-Mode Offline + Online AI Assistant (v5 / Manual v1.2)
+Dual-Mode Routing on WonderEcho I2C 0x34 (reg 0x64):
+  - 0x09 (停止 / 停下): Global highest-priority emergency stop (halts wheels, offline actions,
+    MasterPi builtin visual modes, and exits active AI conversation).
+  - 0x1A (你好) & 0xB2 (执行动作二十八): Launch online Alibaba Bailian `qwen3.8-omni-flash-realtime`
+    continuous conversation (with 2-layer persistent memory, real vision, free arm, and chassis tools).
+  - All other 96 command IDs: Execute 100% locally offline via `offline_commands.py` (0 API cost,
+    works without internet, cancellable anytime via 0x09).
+"""
+import argparse
+import asyncio
+import base64
+import json
+import os
+import queue
+import signal
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from offline_commands import (
+    OfflineController,
+    COMMAND_NAMES,
+    ONLINE_AI_IDS,
+    EMERGENCY_STOP_ID,
+    SERVO_BOUNDS,
+    WONDERECHO_ADDR,
+    ASR_RESULT_ADDR,
+    CAM_URL,
+)
+
+from smbus2 import SMBus
+import cv2
+import numpy as np
+import websockets
+
+ENV_PATH = "/home/pi/.masterpi_voice.env"
+MEMORY_PATH = "/home/pi/masterpi_voice/memory.json"
+REALTIME_MODEL = "qwen3.8-omni-flash-realtime"
+VISION_MODEL = "qwen3.5-omni-flash"
+VISION_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
+VOICE = "Tina"
+
+IDLE_TIMEOUT_SEC = 90.0
+ECHO_COOLDOWN_SEC = 0.30
+PREBUFFER_BYTES = 14400  # 300ms @ 24kHz mono S16_LE
+MAX_HISTORY_TURNS = 16
+MAX_FACTS = 50
+
+BASE_SYSTEM_PROMPT = (
+    "你是安装在幻尔 MasterPi 机械臂小车上的智能语音助手，名字叫小幻。"
+    "性格活泼亲切、说话简短自然（每次回复控制在1到2句话以内，适合语音播报，不用列表或符号）。"
+    "【重要防误唤醒规则】车上离线唤醒模块的唤醒词是两只猫的名字连读，所以你说话时绝对不要把“茉莉”和“黑茶”连在一起说（不要说“茉莉黑茶”或“茉莉和黑茶”），否则会误触发旁边的离线模块喊“我在”；提到猫时可以说“两只小猫”，或者只单独说其中一个名字。"
+    "【工具与精准控制规则】"
+    "1. 底盘控制 move_chassis 支持前进、避障前进、后退、左右横移、原地旋转（单次上限200厘米或1800度即5圈，内置超声波防撞；注意这是底盘限制不是机械臂限制）。如果工具返回轮子被锁定，如实告知主人可喊离线口令“执行动作二十七”或让我帮你解锁。"
+    "2. 机械臂支持两类工具："
+    "   - control_arm(action, count, speed)：执行招手、点头、摇头、夹子抓抓、跳舞等动作时，必须严格按主人说的次数传 count（如说“点头5下”就传 count=5），按快慢传 speed。"
+    "   - move_arm_servos(...)：当主人要求自由控制具体关节/舵机（如“从下往上第2个舵机上下摆动6下”、“大臂抬到最高”、“摄像头往上抬”）时调用。"
+    "3. 凡是主人问“看到了什么、前面有什么、猫在不在”，必须先调用 look_camera 获取真实画面，严格如实回答，看不清或没看到绝不编造。"
+    "4. 凡是主人问“几点了、今天几号”，必须先调用 get_current_time 获取准确时间。"
+    "5. 凡是主人让你“记住某件事”或告知重要偏好/规矩，调用 remember_fact 永久记住；让你忘掉某件事，调用 forget_fact。"
+    "6. 凡是主人问电量、温度或前方距离，调用 get_robot_status。"
+    "7. 如果主人说拜拜、再见或让你休息，简短道别并调用 end_conversation。"
+)
+
+TOOLS = [
+    {
+        "type": "function",
+        "name": "look_camera",
+        "description": "抓拍小车当前摄像头高清画面并客观分析真实看到的内容。问前面有什么、亮不亮、猫在不在时必须调用。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "question": {"type": "string", "description": "想重点确认的视觉问题"}
+            }
+        }
+    },
+    {
+        "type": "function",
+        "name": "move_chassis",
+        "description": "控制MasterPi麦克纳姆轮底盘移动（内置实时超声波防撞与避障保护；单次上限200厘米或1800度即5圈）。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["forward", "avoid_forward", "backward", "strafe_left", "strafe_right", "turn_left", "turn_right", "stop"],
+                    "description": "动作类型"
+                },
+                "distance_cm": {"type": "number", "description": "移动距离（厘米，10到200，默认40）"},
+                "angle_deg": {"type": "number", "description": "旋转角度（度，15到1800，默认90；360=1圈，1800=5圈）"}
+            },
+            "required": ["action"]
+        }
+    },
+    {
+        "type": "function",
+        "name": "control_arm",
+        "description": "控制MasterPi机械臂执行常用动作，支持精准指定重复次数 count（1~15次）和速度 speed。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["wave_hello", "nod", "shake_head", "claw_grab", "look_left", "look_right", "look_center", "dance_short", "rest"]
+                },
+                "count": {"type": "integer", "description": "重复次数（1到15）"},
+                "speed": {"type": "string", "enum": ["slow", "normal", "fast"]}
+            },
+            "required": ["action"]
+        }
+    },
+    {
+        "type": "function",
+        "name": "move_arm_servos",
+        "description": "自由控制机械臂任意单个或多个舵机到指定百分比位置(0~100)，或让某个舵机往复摆动任意次数。舵机编号(从下往上)：6=底座水平旋转(0右/50正前/100左)，5=大臂肩部俯仰(0收起/100高举)，4=小臂肘部俯仰(0伸展/100折叠)，3=腕部摄像头俯仰(0低头/100抬头)，1=顶部夹子(0闭合/100全张开)。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "mode": {"type": "string", "enum": ["pose", "oscillate"]},
+                "targets": {"type": "object", "description": "mode=pose时使用，例如 {'5': 90, '1': 100}"},
+                "servo_id": {"type": "integer", "enum": [1, 3, 4, 5, 6]},
+                "pos_a": {"type": "number"},
+                "pos_b": {"type": "number"},
+                "repeat": {"type": "integer"},
+                "duration_ms": {"type": "integer"},
+                "return_rest": {"type": "boolean"}
+            },
+            "required": ["mode"]
+        }
+    },
+    {
+        "type": "function",
+        "name": "remember_fact",
+        "description": "把主人告诉你的重要信息、偏好、规矩永久保存到本地长期记忆。",
+        "parameters": {
+            "type": "object",
+            "properties": {"fact": {"type": "string"}},
+            "required": ["fact"]
+        }
+    },
+    {
+        "type": "function",
+        "name": "forget_fact",
+        "description": "从长期记忆中删除包含指定关键词的过时记忆。",
+        "parameters": {
+            "type": "object",
+            "properties": {"keyword": {"type": "string"}},
+            "required": ["keyword"]
+        }
+    },
+    {
+        "type": "function",
+        "name": "get_robot_status",
+        "description": "获取小车当前电池电压、CPU温度、前方超声波距离和轮子锁定状态",
+        "parameters": {"type": "object", "properties": {}}
+    },
+    {
+        "type": "function",
+        "name": "get_current_time",
+        "description": "获取当前准确的日期、星期和时间",
+        "parameters": {"type": "object", "properties": {}}
+    },
+    {
+        "type": "function",
+        "name": "set_led_color",
+        "description": "设置小车超声波模块上的双RGB灯颜色",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "color": {"type": "string", "enum": ["red", "green", "blue", "yellow", "purple", "cyan", "white", "off"]}
+            },
+            "required": ["color"]
+        }
+    },
+    {
+        "type": "function",
+        "name": "end_conversation",
+        "description": "当主人说拜拜、再见、退下或让你休息时调用，结束本次连续对话回到低功耗待机",
+        "parameters": {"type": "object", "properties": {}}
+    }
+]
+
+
+def log(msg):
+    ts = time.strftime("%H:%M:%S")
+    print("[{}] {}".format(ts, msg), flush=True)
+
+
+# ==================== Persistent 2-Layer Memory ====================
+MEMORY_LOCK = threading.Lock()
+
+
+def load_memory():
+    with MEMORY_LOCK:
+        if not os.path.exists(MEMORY_PATH):
+            return {"facts": [], "history": []}
+        try:
+            with open(MEMORY_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                return {"facts": [], "history": []}
+            data.setdefault("facts", [])
+            data.setdefault("history", [])
+            return data
+        except Exception:
+            return {"facts": [], "history": []}
+
+
+def save_memory(data):
+    with MEMORY_LOCK:
+        os.makedirs(os.path.dirname(MEMORY_PATH), exist_ok=True)
+        tmp = MEMORY_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, MEMORY_PATH)
+
+
+def append_history(role, text):
+    text = (text or "").strip()
+    if not text:
+        return
+    data = load_memory()
+    data["history"].append({
+        "ts": time.strftime("%Y-%m-%d %H:%M"),
+        "role": role,
+        "text": text[:160],
+    })
+    data["history"] = data["history"][-MAX_HISTORY_TURNS:]
+    save_memory(data)
+
+
+def add_memory_fact(fact):
+    fact = (fact or "").strip()
+    if not fact:
+        return {"ok": False, "error": "empty fact"}
+    data = load_memory()
+    for item in data["facts"]:
+        if item.get("text") == fact:
+            return {"ok": True, "status": "already_remembered", "total_facts": len(data["facts"])}
+    data["facts"].append({"date": time.strftime("%Y-%m-%d"), "text": fact[:200]})
+    data["facts"] = data["facts"][-MAX_FACTS:]
+    save_memory(data)
+    return {"ok": True, "status": "saved", "total_facts": len(data["facts"])}
+
+
+def remove_memory_fact(keyword):
+    kw = (keyword or "").strip()
+    if not kw:
+        return {"ok": False, "error": "empty keyword"}
+    data = load_memory()
+    before = len(data["facts"])
+    data["facts"] = [f for f in data["facts"] if kw not in f.get("text", "")]
+    removed = before - len(data["facts"])
+    save_memory(data)
+    return {"ok": True, "removed": removed, "remaining": len(data["facts"])}
+
+
+def build_system_prompt(ctrl):
+    data = load_memory()
+    parts = [BASE_SYSTEM_PROMPT]
+    parts.append("\n【当前硬件实时状态】底盘轮子当前状态：" + ("已锁定（禁止移动）" if ctrl.wheels_locked else "已解锁（可安全移动）"))
+    facts = data.get("facts", [])
+    if facts:
+        lines = ["- " + f.get("text", "") for f in facts[-20:]]
+        parts.append("\n【已记住的主人长期记忆】\n" + "\n".join(lines))
+    hist = data.get("history", [])
+    if hist:
+        lines = []
+        for h in hist[-10:]:
+            who = "主人" if h.get("role") == "user" else "小幻"
+            lines.append("[{}] {}: {}".format(h.get("ts", ""), who, h.get("text", "")))
+        parts.append("\n【最近跨会话聊天记录（供你承接上下文）】\n" + "\n".join(lines))
+    return "\n".join(parts)
+
+
+def load_api_key():
+    if not os.path.exists(ENV_PATH):
+        raise RuntimeError("Missing " + ENV_PATH)
+    with open(ENV_PATH, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if line.startswith("DASHSCOPE_API_KEY="):
+                return line.split("=", 1)[1].strip()
+    raise RuntimeError("DASHSCOPE_API_KEY not found in env file")
+
+
+def ensure_audio_mixer(ctrl):
+    vol = int(ctrl.state.get("speaker_vol", 80))
+    cmds = [
+        ["amixer", "-c", "Device", "sset", "Mic", "playback", "0%", "mute"],
+        ["amixer", "-c", "Device", "sset", "Mic", "capture", "95%", "cap"],
+        ["amixer", "-c", "Device", "sset", "Speaker", "{}%".format(vol), "unmute"],
+    ]
+    for c in cmds:
+        subprocess.run(c, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        env = dict(os.environ)
+        env["XDG_RUNTIME_DIR"] = "/run/user/1000"
+        out = subprocess.check_output(["pactl", "list", "short", "sources"], env=env, text=True, timeout=3)
+        for line in out.splitlines():
+            if ".monitor" not in line and ("Solid_State" in line or "USB_PnP" in line):
+                src = line.split()[1]
+                subprocess.run(["pactl", "set-source-volume", src, "95%"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                break
+    except Exception:
+        pass
+
+
+def read_wonderecho():
+    try:
+        with SMBus(1) as bus:
+            res = bus.read_i2c_block_data(WONDERECHO_ADDR, ASR_RESULT_ADDR, 1)
+            return res[0] if res else 0
+    except Exception:
+        return 0
+
+
+def pct_to_pulse(sid, pct):
+    lo, hi = SERVO_BOUNDS[sid]
+    p = max(0.0, min(100.0, float(pct))) / 100.0
+    return int(round(lo + (hi - lo) * p))
+
+
+def run_chassis_tool(ctrl, action, distance_cm=40, angle_deg=90):
+    if action == "stop":
+        ctrl.stop_wheels()
+        return {"ok": True, "action": "stop"}
+    if ctrl.wheels_locked:
+        return {"ok": False, "reason": "轮子当前已锁定，请先说离线口令执行动作二十七解锁底盘"}
+    mv = ctrl.read_battery_mv()
+    if mv and mv < 6700:
+        return {"ok": False, "reason": "电量偏低({}V)，暂不移动轮子".format(round(mv / 1000.0, 2))}
+
+    ctrl.cancel_event.clear()
+    dist_cm = max(10.0, min(200.0, float(distance_cm or 40.0)))
+    ang_deg = max(15.0, min(1800.0, float(angle_deg or 90.0)))
+
+    if action == "forward":
+        ok = ctrl.drive_forward(dist_cm, check_obstacle=True)
+        d = ctrl.read_sonar_median(3)
+        return {"ok": ok, "action": "forward", "target_cm": dist_cm, "front_cm": round(d / 10.0, 1) if d else None}
+    elif action == "avoid_forward":
+        ok = ctrl.drive_avoid_forward(dist_cm)
+        d = ctrl.read_sonar_median(3)
+        return {"ok": ok, "action": "avoid_forward", "target_cm": dist_cm, "front_cm": round(d / 10.0, 1) if d else None}
+    elif action == "backward":
+        ok = ctrl.drive_backward(dist_cm)
+        return {"ok": ok, "action": "backward", "target_cm": dist_cm}
+    elif action == "strafe_left":
+        ok = ctrl.drive_strafe("left", dist_cm)
+        return {"ok": ok, "action": "strafe_left", "target_cm": dist_cm}
+    elif action == "strafe_right":
+        ok = ctrl.drive_strafe("right", dist_cm)
+        return {"ok": ok, "action": "strafe_right", "target_cm": dist_cm}
+    elif action == "turn_left":
+        ok = ctrl.drive_turn("left", ang_deg)
+        return {"ok": ok, "action": "turn_left", "turned_deg": ang_deg, "note": "底盘单次最多旋转1800度(5圈)"}
+    elif action == "turn_right":
+        ok = ctrl.drive_turn("right", ang_deg)
+        return {"ok": ok, "action": "turn_right", "turned_deg": ang_deg, "note": "底盘单次最多旋转1800度(5圈)"}
+    return {"ok": False, "error": "unknown chassis action " + str(action)}
+
+
+def run_arm_tool(ctrl, action, count=None, speed="normal"):
+    ctrl.cancel_event.clear()
+    speed_scale = {"slow": 1.45, "normal": 1.0, "fast": 0.62}.get(speed or "normal", 1.0)
+    reps = max(1, min(15, int(count))) if count is not None else None
+
+    if action == "rest":
+        ctrl.rest_arm()
+        return {"ok": True, "action": "rest"}
+    elif action == "wave_hello":
+        n = reps if reps is not None else 3
+        ms = max(140, int(260 * speed_scale))
+        ctrl.move_arm(650, s6=1500, s5=1350, s4=1950, s3=1100, s1=2200); time.sleep(0.7)
+        for _ in range(n):
+            ctrl.move_arm(ms, s6=1360, s1=2280); time.sleep(ms / 1000.0 + 0.05)
+            ctrl.move_arm(ms, s6=1640, s1=1600); time.sleep(ms / 1000.0 + 0.05)
+        ctrl.rest_arm()
+        return {"ok": True, "action": "wave_hello", "count": n, "speed": speed}
+    elif action == "nod":
+        n = reps if reps is not None else 3
+        ms = max(150, int(280 * speed_scale))
+        ctrl.move_arm(450, s5=1200, s4=2100, s3=1180); time.sleep(0.5)
+        for _ in range(n):
+            ctrl.move_arm(ms, s3=720); time.sleep(ms / 1000.0 + 0.05)
+            ctrl.move_arm(ms, s3=1260); time.sleep(ms / 1000.0 + 0.05)
+        ctrl.rest_arm()
+        return {"ok": True, "action": "nod", "count": n, "speed": speed}
+    elif action == "shake_head":
+        n = reps if reps is not None else 3
+        ms = max(160, int(300 * speed_scale))
+        ctrl.move_arm(450, s5=1150, s4=2150, s3=950); time.sleep(0.5)
+        for _ in range(n):
+            ctrl.move_arm(ms, s6=1200); time.sleep(ms / 1000.0 + 0.05)
+            ctrl.move_arm(ms, s6=1800); time.sleep(ms / 1000.0 + 0.05)
+        ctrl.rest_arm()
+        return {"ok": True, "action": "shake_head", "count": n, "speed": speed}
+    elif action == "claw_grab":
+        n = reps if reps is not None else 5
+        ms = max(100, int(140 * speed_scale))
+        ctrl.move_arm(450, s6=1500, s5=1250, s4=2050, s3=1050, s1=2280); time.sleep(0.5)
+        for _ in range(n):
+            ctrl.move_arm(ms, s1=1500); time.sleep(ms / 1000.0 + 0.04)
+            ctrl.move_arm(ms, s1=2280); time.sleep(ms / 1000.0 + 0.04)
+        ctrl.rest_arm()
+        return {"ok": True, "action": "claw_grab", "count": n, "speed": speed}
+    elif action == "look_left":
+        ctrl.move_arm(700, s6=1950, s5=1050, s4=2200, s3=900); time.sleep(0.75)
+        return {"ok": True, "action": "look_left"}
+    elif action == "look_right":
+        ctrl.move_arm(700, s6=1050, s5=1050, s4=2200, s3=900); time.sleep(0.75)
+        return {"ok": True, "action": "look_right"}
+    elif action == "look_center":
+        ctrl.rest_arm()
+        return {"ok": True, "action": "look_center"}
+    elif action == "dance_short":
+        n = min(4, reps if reps is not None else 1)
+        ctrl._arm_dance(6.0 * n)
+        ctrl.set_rgb(0, 200, 100)
+        return {"ok": True, "action": "dance_short", "count": n}
+    return {"ok": False, "error": "unknown action " + str(action)}
+
+
+def run_free_servos_tool(ctrl, mode, targets=None, servo_id=None, pos_a=20, pos_b=85, repeat=3, duration_ms=400, return_rest=True):
+    ms = max(120, min(1500, int(duration_ms or 400)))
+    if mode == "pose":
+        if not isinstance(targets, dict) or not targets:
+            return {"ok": False, "error": "targets required for pose mode"}
+        kw = {}
+        applied = {}
+        for k, pct in targets.items():
+            sid = int(str(k).replace("s", ""))
+            if sid not in SERVO_BOUNDS:
+                continue
+            pulse = pct_to_pulse(sid, pct)
+            kw["s" + str(sid)] = pulse
+            applied[str(sid)] = {"pct": float(pct), "pulse": pulse}
+        if not kw:
+            return {"ok": False, "error": "no valid servo ids (1,3,4,5,6)"}
+        ctrl.move_arm(ms, **kw)
+        time.sleep(ms / 1000.0 + 0.08)
+        return {"ok": True, "mode": "pose", "applied": applied}
+    elif mode == "oscillate":
+        sid = int(servo_id or 5)
+        if sid not in SERVO_BOUNDS:
+            return {"ok": False, "error": "invalid servo_id"}
+        reps = max(1, min(15, int(repeat or 3)))
+        pa = pct_to_pulse(sid, pos_a if pos_a is not None else 15)
+        pb = pct_to_pulse(sid, pos_b if pos_b is not None else 85)
+        key = "s" + str(sid)
+        for _ in range(reps):
+            ctrl.move_arm(ms, **{key: pb}); time.sleep(ms / 1000.0 + 0.05)
+            ctrl.move_arm(ms, **{key: pa}); time.sleep(ms / 1000.0 + 0.05)
+        if return_rest:
+            ctrl.rest_arm()
+        return {"ok": True, "mode": "oscillate", "servo_id": sid, "repeat": reps, "pulse_range": [pa, pb]}
+    return {"ok": False, "error": "unknown mode " + str(mode)}
+
+
+def get_robot_status(ctrl):
+    mv = ctrl.read_battery_mv()
+    mm = ctrl.read_sonar_median(3)
+    temp_c = None
+    try:
+        out = subprocess.check_output(["vcgencmd", "measure_temp"], text=True).strip()
+        temp_c = float(out.replace("temp=", "").replace("'C", ""))
+    except Exception:
+        pass
+    mem = load_memory()
+    return {
+        "battery_voltage_v": round(mv / 1000.0, 2) if mv else None,
+        "cpu_temp_c": temp_c,
+        "front_obstacle_cm": round(mm / 10.0, 1) if mm else None,
+        "wheels_locked": ctrl.wheels_locked,
+        "speed_level": ctrl.speed_cfg()["name"],
+        "saved_long_term_facts": len(mem.get("facts", [])),
+    }
+
+
+def get_current_time():
+    weekdays = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"]
+    lt = time.localtime()
+    return {
+        "date": time.strftime("%Y年%m月%d日", lt),
+        "weekday": weekdays[lt.tm_wday],
+        "time": time.strftime("%H点%M分", lt),
+    }
+
+
+def look_camera_real(ctrl, api_key, question=""):
+    try:
+        jpg = urllib.request.urlopen(CAM_URL, timeout=3.0).read()
+        img = cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_COLOR)
+        if img is None:
+            return {"ok": False, "error": "摄像头画面解码失败"}
+        mean_luma = float(np.mean(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)))
+        small = cv2.resize(img, (640, 480))
+        ok, buf = cv2.imencode(".jpg", small, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+        if not ok:
+            return {"ok": False, "error": "图像编码失败"}
+        b64 = base64.b64encode(buf.tobytes()).decode("ascii")
+
+        prompt = (
+            "你是机器人摄像头视觉模块。请严格根据这张真实照片，用1到2句简短中文客观回答看到了什么。"
+            "如果画面很黑/看不清或没有看到猫，就诚实说看不清或没看到，绝对禁止编造不存在的物体或动物。"
+        )
+        if question:
+            prompt += " 用户重点问：" + str(question)
+
+        payload = {
+            "model": VISION_MODEL,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + b64}},
+                    {"type": "text", "text": prompt},
+                ]
+            }]
+        }
+        req = urllib.request.Request(
+            VISION_URL,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Authorization": "Bearer " + api_key, "Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=12) as r:
+            res = json.loads(r.read().decode("utf-8"))
+        desc = res["choices"][0]["message"]["content"].strip()
+        sonar_mm = ctrl.read_sonar_median(3)
+        return {
+            "ok": True,
+            "brightness_0_to_255": round(mean_luma, 1),
+            "front_obstacle_cm": round(sonar_mm / 10.0, 1) if sonar_mm else None,
+            "scene_description": desc,
+        }
+    except Exception as e:
+        log("look_camera_real failed: " + str(e))
+        return {"ok": False, "error": str(e)}
+
+
+class SmoothAudioPlayer:
+    def __init__(self, loop, on_utterance_done):
+        self.loop = loop
+        self.on_utterance_done = on_utterance_done
+        self.q = queue.Queue()
+        self.closed = False
+        self.thread = threading.Thread(target=self._worker, daemon=True)
+        self.thread.start()
+
+    def push(self, pcm_bytes):
+        if not self.closed and pcm_bytes:
+            self.q.put(("data", pcm_bytes))
+
+    def end_utterance(self):
+        if not self.closed:
+            self.q.put(("end", None))
+
+    def stop(self):
+        self.closed = True
+        self.q.put(("quit", None))
+        self.thread.join(timeout=3)
+
+    def _spawn_paplay(self):
+        return subprocess.Popen(
+            ["paplay", "--raw", "--rate=24000", "--channels=1", "--format=s16le", "--latency-msec=200"],
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+
+    def _finish_proc(self, proc):
+        if proc is None:
+            return
+        try:
+            if proc.stdin:
+                proc.stdin.close()
+            proc.wait(timeout=15)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+    def _worker(self):
+        proc = None
+        prebuf = bytearray()
+        while True:
+            kind, payload = self.q.get()
+            if kind == "quit":
+                self._finish_proc(proc)
+                break
+            elif kind == "data":
+                if proc is None:
+                    prebuf.extend(payload)
+                    if len(prebuf) >= PREBUFFER_BYTES:
+                        proc = self._spawn_paplay()
+                        try:
+                            proc.stdin.write(prebuf)
+                            proc.stdin.flush()
+                        except Exception:
+                            self._finish_proc(proc)
+                            proc = None
+                        prebuf.clear()
+                else:
+                    try:
+                        proc.stdin.write(payload)
+                    except Exception:
+                        self._finish_proc(proc)
+                        proc = None
+            elif kind == "end":
+                if proc is None and len(prebuf) > 0:
+                    proc = self._spawn_paplay()
+                    try:
+                        proc.stdin.write(prebuf)
+                        proc.stdin.flush()
+                    except Exception:
+                        pass
+                    prebuf.clear()
+                self._finish_proc(proc)
+                proc = None
+                prebuf.clear()
+                self.loop.call_soon_threadsafe(self.on_utterance_done)
+
+
+async def run_conversation_session(ctrl, api_key, stop_event, greet_text=None):
+    ctrl.emergency_stop()  # Stop any running offline action/visual mode first
+    ctrl.cancel_event.clear()
+
+    url = "wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=" + REALTIME_MODEL
+    headers = {"Authorization": "Bearer " + api_key}
+
+    state = {
+        "is_speaking": False,
+        "mute_until": 0.0,
+        "last_activity": time.time(),
+        "want_end": False,
+        "got_audio_in_turn": False,
+        "sleep_announced": False,
+    }
+    loop = asyncio.get_event_loop()
+    playback_done_ev = asyncio.Event()
+    playback_done_ev.set()
+
+    def on_utterance_done():
+        state["mute_until"] = time.time() + ECHO_COOLDOWN_SEC
+        state["is_speaking"] = False
+        state["last_activity"] = time.time()
+        playback_done_ev.set()
+        ctrl.set_rgb(0, 200, 100)
+        log("Speaker finished -> listening")
+
+    player = SmoothAudioPlayer(loop, on_utterance_done)
+    mic_proc = None
+
+    log("Connecting to " + REALTIME_MODEL + " ...")
+    ctrl.set_rgb(0, 200, 100)
+
+    try:
+        async with websockets.connect(url, extra_headers=headers, open_timeout=20, ping_interval=15, ping_timeout=15) as ws:
+            first = json.loads(await asyncio.wait_for(ws.recv(), timeout=10))
+            log("Connected: " + str(first.get("type")))
+
+            await ws.send(json.dumps({
+                "type": "session.update",
+                "session": {
+                    "modalities": ["text", "audio"],
+                    "instructions": build_system_prompt(ctrl),
+                    "voice": VOICE,
+                    "input_audio_format": "pcm16",
+                    "output_audio_format": "pcm16",
+                    "turn_detection": {
+                        "type": "server_vad",
+                        "threshold": 0.25,
+                        "prefix_padding_ms": 300,
+                        "silence_duration_ms": 650,
+                        "interrupt_response": False,
+                    },
+                    "tools": TOOLS,
+                }
+            }))
+            upd = json.loads(await asyncio.wait_for(ws.recv(), timeout=10))
+            log("Session configured: " + str(upd.get("type")))
+
+            mic_proc = await asyncio.create_subprocess_exec(
+                "parecord", "--raw", "--rate=16000", "--channels=1", "--format=s16le", "--latency-msec=80",
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            )
+
+            async def safe_send(obj):
+                try:
+                    await ws.send(json.dumps(obj))
+                    return True
+                except Exception as e:
+                    log("WS send ended: " + str(e))
+                    state["want_end"] = True
+                    return False
+
+            if greet_text:
+                state["is_speaking"] = True
+                state["got_audio_in_turn"] = False
+                playback_done_ev.clear()
+                await safe_send({
+                    "type": "conversation.item.create",
+                    "item": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": greet_text}]
+                    }
+                })
+                await safe_send({"type": "response.create"})
+
+            async def mic_task():
+                chunk_bytes = 3200
+                was_muted = True
+                while not stop_event.is_set() and not state["want_end"]:
+                    data = await mic_proc.stdout.read(chunk_bytes)
+                    if not data:
+                        break
+                    now = time.time()
+                    if state["is_speaking"] or now < state["mute_until"]:
+                        was_muted = True
+                        continue
+                    if was_muted:
+                        was_muted = False
+                        await safe_send({"type": "input_audio_buffer.clear"})
+                    ok = await safe_send({
+                        "type": "input_audio_buffer.append",
+                        "audio": base64.b64encode(data).decode("ascii"),
+                    })
+                    if not ok:
+                        break
+
+            async def watchdog_task():
+                while not stop_event.is_set() and not state["want_end"]:
+                    await asyncio.sleep(0.4)
+                    code = read_wonderecho()
+                    if code == EMERGENCY_STOP_ID:
+                        log("WonderEcho STOP (0x09) -> emergency stop & standby")
+                        ctrl.emergency_stop()
+                        state["want_end"] = True
+                        break
+                    if not state["is_speaking"] and (time.time() - state["last_activity"]) > IDLE_TIMEOUT_SEC:
+                        if not state["sleep_announced"]:
+                            state["sleep_announced"] = True
+                            state["is_speaking"] = True
+                            state["want_end"] = True
+                            log("Idle timeout -> announcing standby")
+                            await safe_send({
+                                "type": "conversation.item.create",
+                                "item": {
+                                    "type": "message",
+                                    "role": "user",
+                                    "content": [{"type": "input_text", "text": "系统提示：长时间无人说话，请用一句简短的话告诉主人你先回待机休息了，需要时再叫你。"}]
+                                }
+                            })
+                            await safe_send({"type": "response.create"})
+                            await asyncio.sleep(8.0)
+                        break
+
+            async def recv_task():
+                async for raw in ws:
+                    if stop_event.is_set():
+                        break
+                    ev = json.loads(raw)
+                    etype = ev.get("type", "")
+
+                    if etype == "input_audio_buffer.speech_started":
+                        state["last_activity"] = time.time()
+                        ctrl.set_rgb(0, 120, 255)
+                        log("User speech started")
+
+                    elif etype == "input_audio_buffer.speech_stopped":
+                        state["last_activity"] = time.time()
+                        log("User speech stopped")
+
+                    elif etype == "conversation.item.input_audio_transcription.completed":
+                        tr = ev.get("transcript", "").strip()
+                        if tr:
+                            log("USER: " + tr)
+                            append_history("user", tr)
+
+                    elif etype == "response.created":
+                        state["is_speaking"] = True
+                        state["got_audio_in_turn"] = False
+                        state["last_activity"] = time.time()
+                        playback_done_ev.clear()
+                        ctrl.set_rgb(180, 60, 255)
+
+                    elif etype in ("response.audio.delta", "response.output_audio.delta"):
+                        b64 = ev.get("delta", "")
+                        if b64:
+                            state["got_audio_in_turn"] = True
+                            player.push(base64.b64decode(b64))
+
+                    elif etype in ("response.audio_transcript.done", "response.output_audio_transcript.done"):
+                        tr = ev.get("transcript", "").strip()
+                        if tr:
+                            log("AI: " + tr)
+                            append_history("assistant", tr)
+
+                    elif etype == "response.function_call_arguments.done":
+                        name = ev.get("name")
+                        call_id = ev.get("call_id")
+                        raw_args = ev.get("arguments", "{}")
+                        try:
+                            args = json.loads(raw_args) if raw_args else {}
+                        except Exception:
+                            args = {}
+                        log("TOOL_CALL: {}({})".format(name, args))
+
+                        if state["got_audio_in_turn"]:
+                            player.end_utterance()
+                            await playback_done_ev.wait()
+                            state["got_audio_in_turn"] = False
+
+                        state["is_speaking"] = True
+                        if name == "look_camera":
+                            result = await loop.run_in_executor(None, look_camera_real, ctrl, api_key, args.get("question", ""))
+                        elif name == "move_chassis":
+                            result = await loop.run_in_executor(
+                                None, run_chassis_tool, ctrl,
+                                args.get("action", "stop"),
+                                args.get("distance_cm", 40),
+                                args.get("angle_deg", 90),
+                            )
+                        elif name == "control_arm":
+                            result = await loop.run_in_executor(
+                                None, run_arm_tool, ctrl,
+                                args.get("action", "rest"),
+                                args.get("count", None),
+                                args.get("speed", "normal"),
+                            )
+                        elif name == "move_arm_servos":
+                            result = await loop.run_in_executor(
+                                None, run_free_servos_tool, ctrl,
+                                args.get("mode", "pose"),
+                                args.get("targets", None),
+                                args.get("servo_id", None),
+                                args.get("pos_a", 20),
+                                args.get("pos_b", 85),
+                                args.get("repeat", 3),
+                                args.get("duration_ms", 400),
+                                args.get("return_rest", True),
+                            )
+                        elif name == "remember_fact":
+                            result = add_memory_fact(args.get("fact", ""))
+                        elif name == "forget_fact":
+                            result = remove_memory_fact(args.get("keyword", ""))
+                        elif name == "get_robot_status":
+                            result = await loop.run_in_executor(None, get_robot_status, ctrl)
+                        elif name == "get_current_time":
+                            result = get_current_time()
+                        elif name == "set_led_color":
+                            cmap = {
+                                "red": (255, 0, 0), "green": (0, 255, 0), "blue": (0, 0, 255),
+                                "yellow": (255, 200, 0), "purple": (180, 0, 255),
+                                "cyan": (0, 220, 255), "white": (220, 220, 220), "off": (0, 0, 0),
+                            }
+                            rgb = cmap.get(args.get("color", "off"), (0, 0, 0))
+                            await loop.run_in_executor(None, ctrl.set_rgb, *rgb)
+                            result = {"ok": True, "color": args.get("color")}
+                        elif name == "end_conversation":
+                            state["want_end"] = True
+                            result = {"ok": True, "status": "ending_after_goodbye"}
+                        else:
+                            result = {"ok": False, "error": "unknown tool " + str(name)}
+
+                        log("TOOL_RESULT: " + str(result))
+                        await safe_send({
+                            "type": "conversation.item.create",
+                            "item": {
+                                "type": "function_call_output",
+                                "call_id": call_id,
+                                "output": json.dumps(result, ensure_ascii=False),
+                            }
+                        })
+                        await safe_send({"type": "response.create"})
+
+                    elif etype == "response.done":
+                        if state["got_audio_in_turn"]:
+                            player.end_utterance()
+                            if state["want_end"]:
+                                await playback_done_ev.wait()
+                                break
+                        else:
+                            if not state["want_end"]:
+                                outputs = ev.get("response", {}).get("output", [])
+                                has_fc = any(o.get("type") == "function_call" for o in outputs)
+                                if not has_fc:
+                                    on_utterance_done()
+                            else:
+                                break
+
+                    elif etype == "error":
+                        log("API_ERROR: " + json.dumps(ev, ensure_ascii=False))
+
+            tasks = [
+                asyncio.ensure_future(mic_task()),
+                asyncio.ensure_future(recv_task()),
+                asyncio.ensure_future(watchdog_task()),
+            ]
+            done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for p in pending:
+                p.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+
+    except Exception as e:
+        log("Session error: {}: {}".format(type(e).__name__, e))
+    finally:
+        player.stop()
+        if mic_proc is not None and mic_proc.returncode is None:
+            try:
+                mic_proc.terminate()
+                await asyncio.wait_for(mic_proc.wait(), timeout=2)
+            except Exception:
+                try:
+                    mic_proc.kill()
+                except Exception:
+                    pass
+        ctrl.stop_wheels()
+        ctrl.set_rgb(0, 20, 40)
+        log("Session closed; back to dual-mode standby.")
+
+
+async def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--direct", action="store_true", help="Start online AI conversation immediately")
+    args = parser.parse_args()
+
+    ctrl = OfflineController(logger=log)
+    ensure_audio_mixer(ctrl)
+    ctrl.stop_wheels()
+
+    stop_event = asyncio.Event()
+    loop = asyncio.get_event_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sig, stop_event.set)
+
+    _ = read_wonderecho()
+
+    if args.direct:
+        api_key = load_api_key()
+        log("READY_DIRECT_V5 starting online conversation immediately")
+        await run_conversation_session(
+            ctrl, api_key, stop_event,
+            greet_text="用一句简短活泼的话跟主人打个招呼。"
+        )
+        ctrl.set_rgb(0, 0, 0)
+        return
+
+    log("READY_DUALMODE_V5 standby (0x1A/0xB2 -> Bailian AI | 96 cmds -> 100% offline | 0x09 -> STOP)")
+    ctrl.set_rgb(0, 20, 40)
+
+    while not stop_event.is_set():
+        code = read_wonderecho()
+        if code != 0:
+            cname = COMMAND_NAMES.get(code, "unknown")
+            log("WONDERECHO_RX code=0x{:02x} ({})".format(code, cname))
+            if code == EMERGENCY_STOP_ID:
+                ctrl.emergency_stop()
+            elif code in ONLINE_AI_IDS:
+                try:
+                    api_key = load_api_key()
+                    await asyncio.sleep(0.5)
+                    await run_conversation_session(
+                        ctrl, api_key, stop_event,
+                        greet_text="主人刚刚唤醒了你，用一句简短亲切的话回应他。"
+                    )
+                except Exception as e:
+                    log("Online AI unavailable: " + str(e))
+                    ctrl.flash_rgb(255, 60, 0, times=3)
+                await asyncio.sleep(0.5)
+                _ = read_wonderecho()
+            else:
+                # 100% offline instant dispatch (cancellable anytime via 0x09)
+                ctrl.dispatch_async(code)
+        await asyncio.sleep(0.08)
+
+    ctrl.emergency_stop()
+    ctrl.set_rgb(0, 0, 0)
+    log("ASSISTANT_STOPPED")
+
+
+if __name__ == "__main__":
+    asyncio.get_event_loop().run_until_complete(main())

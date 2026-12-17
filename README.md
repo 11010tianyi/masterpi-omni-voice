@@ -1,0 +1,114 @@
+# MasterPi-OmniVoice
+
+**幻尔 MasterPi 树莓派机械臂小车的双模式 AI 语音视觉控制框架**——融合 **WonderEcho 100 条纯离线语音直控** 与 **阿里云百炼实时全模态大模型（Qwen3.8-Omni Realtime + Qwen3.5-Omni 视觉）**，专为无硬件 AEC 的低成本 USB 声卡（如微雪 `USB TO AUDIO`）与 32 位 Raspbian 树莓派 4B 深度优化。
+
+---
+
+## 核心亮点
+
+- **在线 + 离线双模式智能路由**
+  - **0 费用纯离线模式（96 个指令码 / 97 条口令）**：断网可用、毫秒级响应，完整覆盖底盘走位/避障、5 自由度机械臂特技、逗猫专场、灯光控制、原厂 OpenCV 视觉玩法、本地拍照存盘、离线数字语音报电量，以及 10 条智能家居预留口令创意映射与 30 个主题万能槽位。
+  - **在线全模态连续对话（`0x1A` 你好 / `0xB2` 动作二十八）**：直连百炼 `qwen3.8-omni-flash-realtime` WebSocket，支持自然口语多轮连续对话与实时 Function Calling。
+  - **全局最高优先级离线急停（`0x09` 停下 / 停止）**：任何长动作或在线对话中随时毫秒级刹停四轮并退回待机。
+- **无硬件 AEC 也能 0 自打断、丝滑不卡顿**
+  - 采用独立后台音频播放线程 + PulseAudio 原生 `paplay`（300 ms 预缓冲）+ `parecord`，彻底解决树莓派 ALSA↔PulseAudio 桥接卡音问题；
+  - 服务端 `interrupt_response=False` + 本地半双工静音门控 + `0.30s` 余音冷却，彻底杜绝喇叭声音灌回麦克风导致自打断；
+  - 启动自动静音微雪板载 `Mic Playback` 硬件监听回环，根治啸叫。
+- **真实摄像头视觉（无幻觉）**
+  - `look_camera` 工具实时抓拍 `640×480` 画面，交由 `qwen3.5-omni-flash` 客观分析（实测 ~0.8s）并返回画面亮度与超声波测距，看不清或没看到目标时如实回答，绝不编造。
+- **双层本地持久化记忆**
+  - 跨会话自动保留最近 16 轮对话摘要，休眠重连后无缝接着聊；
+  - 支持语音 `remember_fact` / `forget_fact` 永久记录或删除主人偏好与规矩（重启不丢失）。
+- **机械臂底层 I2C `0x7A` 直控 + 自由舵机控制**
+  - 绕开幻尔 `RPCServer.py` 官方 `SetPWMServo` 全局列表污染 Bug，直接按 `Board.py` 协议与出厂 `Deviation.yaml` 偏移驱动 5 个 PWM 舵机；
+  - 支持参数化动作（精准次数 `1–15` 次 & 快/中/慢三档速度）与全自由度单/多舵机直控（`move_arm_servos`）。
+- **多层物理安全护栏**
+  - 语音一键锁轮 / 解锁轮（动作二十六 / 二十七，离线与在线共享持久化状态，适配书桌调试 vs 地面运行）；
+  - 前进/避障模式 `50 ms` 高频超声波防撞（`≤ 36 cm` 急停或自动麦轮横移绕障）；
+  - `< 6.70 V` 低电压自动禁动底盘保护 2S 锂电池。
+
+---
+
+## 系统架构
+
+```mermaid
+flowchart LR
+    U["主人语音"] --> WE["WonderEcho 离线模块<br/>I2C 0x34 · 0 CPU待机"]
+    WE -->|"0x09 停止/停下"| STOP["全局离线硬急停<br/>刹停四轮 + 停动作 + 退待机"]
+    WE -->|"0x1A 你好 / 0xB2 动作二十八"| AI["联网模式 · 阿里百炼<br/>qwen3.8-omni-flash-realtime"]
+    WE -->|"其余 96 个指令码"| OFF["纯离线本地秒执行<br/>offline_commands.py"]
+    MIC["微雪 USB TO AUDIO<br/>16kHz 麦 + 24kHz 喇叭"] <--> AI
+    AI -->|"按需 640×480 拍照"| VL["阿里百炼视觉<br/>qwen3.5-omni-flash"]
+    AI --> CTRL["统一硬件与安全护栏层"]
+    OFF --> CTRL
+    CTRL --> ARM["5 自由度机械臂 (I2C 0x7A)"]
+    CTRL --> CAR["麦克纳姆轮底盘 (9030 RPC) & 超声波 (0x77)"]
+```
+
+---
+
+## 硬件要求
+
+| 组件 | 说明 |
+|---|---|
+| 机器人本体 | 幻尔科技 Hiwonder MasterPi（树莓派 4B，含 5 自由度机械臂、麦克纳姆轮底盘、MJPG 摄像头、I2C 超声波） |
+| 离线语音模块 | 幻尔 WonderEcho（CI1302，接扩展板 4-pin `IIC` 口，地址 `0x34`） |
+| USB 声卡 | 微雪 Waveshare `USB TO AUDIO`（免驱 UAC，`0c76:1203`）+ 8Ω 5W 腔体喇叭 |
+
+---
+
+## 快速开始
+
+### 1. 在树莓派上配置百炼 API Key
+在树莓派创建权限为 `0600` 的环境文件 `/home/pi/.masterpi_voice.env`（参考 [`.env.example`](.env.example)）：
+
+```bash
+umask 077
+cat << 'EOF' > /home/pi/.masterpi_voice.env
+DASHSCOPE_API_KEY=your_dashscope_api_key_here
+EOF
+chmod 600 /home/pi/.masterpi_voice.env
+```
+
+### 2. 本地校验与一键部署到树莓派
+在开发机（已配置树莓派 SSH 免密）执行：
+
+```bash
+# 运行语法与 99 个离线指令码覆盖自检
+python3 scripts/verify_coverage.py
+
+# 推送代码与文档至树莓派并启动双模式后台守护进程
+MASTERPI_HOST=pi@192.168.31.210 ./scripts/deploy.sh
+```
+
+### 3. 开始使用
+- 待机时超声波 RGB 灯呈 **暗蓝色**；
+- 喊 **“茉莉黑茶”**（或你固件里的唤醒词）→ 等回 **“我在”** →
+  - 说 **“你好”**：进入阿里百炼实时全模态连续对话；
+  - 说任意离线口令（如 **“前进”**、**“招招手”**、**“执行动作一”**、**“执行动作二十六”**）：0 费用离线秒执行；
+  - 任何时候喊 **“停下”**：离线急停并退回待机。
+
+---
+
+## 项目目录与文档
+
+```text
+masterpi-omni-voice/
+├── src/
+│   ├── assistant.py           # v5 双模式主程序（路由 + 百炼实时语音 + 持久化记忆 + 真实视觉）
+│   └── offline_commands.py    # 全部 100 条 WonderEcho 离线命令词执行引擎
+├── scripts/
+│   ├── deploy.sh              # 一键同步部署与重启脚本
+│   └── verify_coverage.py     # 指令码覆盖率与语法自检脚本
+└── docs/
+    ├── USER_MANUAL.md         # 完整用户手册（含 100 条口令速查表与运维指南）
+    ├── HARDWARE_NOTES.md      # 硬件踩坑记录（I2C 0x7A、微雪防啸叫、WonderEcho 协议、Wi-Fi 调优）
+    └── WONDERECHO_DESIGN.md   # 100 条离线命令词完整设计说明
+```
+
+- 完整使用说明与口令速查：[docs/USER_MANUAL.md](docs/USER_MANUAL.md)
+- 硬件调试与避坑指南：[docs/HARDWARE_NOTES.md](docs/HARDWARE_NOTES.md)
+
+## License
+
+MIT License — 详见 [LICENSE](LICENSE)。

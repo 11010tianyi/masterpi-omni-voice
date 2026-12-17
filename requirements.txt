@@ -1,0 +1,7 @@
+# Tested on Raspberry Pi 4B / Raspbian 10 (Buster) / Python 3.7.3
+# Most packages are pre-installed on Hiwonder MasterPi image; install only what is missing.
+websockets>=10.3,<12
+smbus2>=0.4.1
+PyYAML>=5.3
+numpy>=1.16
+# OpenCV (python3-opencv) and PulseAudio tools (paplay/parecord) are provided by OS apt packages.
