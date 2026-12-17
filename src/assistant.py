@@ -1,7 +1,7 @@
 #!/usr/bin/python3
 # -*- coding: utf-8 -*-
 """
-MasterPi Dual-Mode Offline + Online AI Assistant (v5 / Manual v1.2)
+MasterPi Dual-Mode Offline + Online AI Assistant (v5.1 / Manual v1.3.1)
 Dual-Mode Routing on WonderEcho I2C 0x34 (reg 0x64):
   - 0x09 (停止 / 停下): Global highest-priority emergency stop (halts wheels, offline actions,
     MasterPi builtin visual modes, and exits active AI conversation).
@@ -14,9 +14,11 @@ import argparse
 import asyncio
 import base64
 import json
+import math
 import os
 import queue
 import signal
+import struct
 import subprocess
 import sys
 import threading
@@ -47,11 +49,17 @@ VISION_MODEL = "qwen3.5-omni-flash"
 VISION_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
 VOICE = "Tina"
 
-IDLE_TIMEOUT_SEC = 90.0
+IDLE_TIMEOUT_SEC = float(os.environ.get("MASTERPI_IDLE_TIMEOUT_SEC", "90.0"))
 ECHO_COOLDOWN_SEC = 0.30
 PREBUFFER_BYTES = 14400  # 300ms @ 24kHz mono S16_LE
 MAX_HISTORY_TURNS = 16
 MAX_FACTS = 50
+WS_OPEN_TIMEOUT_SEC = 15.0
+WS_SEND_TIMEOUT_SEC = 5.0
+WS_CLOSE_TIMEOUT_SEC = 3.0
+MIC_READ_TIMEOUT_SEC = 3.0
+SPEAKING_STALL_TIMEOUT_SEC = 45.0
+GOODBYE_MAX_WAIT_SEC = 10.0
 
 BASE_SYSTEM_PROMPT = (
     "你是安装在幻尔 MasterPi 机械臂小车上的智能语音助手，名字叫小幻。"
@@ -554,12 +562,45 @@ def look_camera_real(ctrl, api_key, question=""):
         return {"ok": False, "error": str(e)}
 
 
+def play_local_chime(notes, volume=0.22):
+    """Play a soft synthesized PCM chime locally via paplay (zero network dependency, bounded timeout)."""
+    rate = 24000
+    fade_samples = int(rate * 0.012)
+    chunks = bytearray()
+    for freq, dur in notes:
+        n = max(1, int(rate * dur))
+        if freq <= 0:
+            chunks.extend(b"\x00\x00" * n)
+            continue
+        for i in range(n):
+            env = 1.0
+            if i < fade_samples:
+                env = i / float(fade_samples)
+            elif i > n - fade_samples:
+                env = max(0.0, (n - i) / float(fade_samples))
+            sample = int(32767 * volume * env * math.sin(2.0 * math.pi * freq * i / rate))
+            chunks.extend(struct.pack("<h", sample))
+    try:
+        subprocess.run(
+            ["paplay", "--raw", "--rate=24000", "--channels=1", "--format=s16le", "--latency-msec=80"],
+            input=bytes(chunks),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=3.0,
+        )
+    except Exception:
+        pass
+
+
 class SmoothAudioPlayer:
     def __init__(self, loop, on_utterance_done):
         self.loop = loop
         self.on_utterance_done = on_utterance_done
         self.q = queue.Queue()
         self.closed = False
+        self.aborting = False
+        self._proc_lock = threading.Lock()
+        self._current_proc = None
         self.thread = threading.Thread(target=self._worker, daemon=True)
         self.thread.start()
 
@@ -573,27 +614,55 @@ class SmoothAudioPlayer:
 
     def stop(self):
         self.closed = True
+        self.aborting = True
+        # Drain any queued audio so quit is processed immediately
+        while True:
+            try:
+                self.q.get_nowait()
+            except queue.Empty:
+                break
+        with self._proc_lock:
+            proc = self._current_proc
+        if proc is not None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
         self.q.put(("quit", None))
-        self.thread.join(timeout=3)
+        self.thread.join(timeout=2.5)
+        with self._proc_lock:
+            proc = self._current_proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
 
     def _spawn_paplay(self):
-        return subprocess.Popen(
+        proc = subprocess.Popen(
             ["paplay", "--raw", "--rate=24000", "--channels=1", "--format=s16le", "--latency-msec=200"],
             stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
+        with self._proc_lock:
+            self._current_proc = proc
+        return proc
 
-    def _finish_proc(self, proc):
+    def _finish_proc(self, proc, wait_timeout=15):
         if proc is None:
             return
         try:
             if proc.stdin:
                 proc.stdin.close()
-            proc.wait(timeout=15)
+            proc.wait(timeout=wait_timeout)
         except Exception:
             try:
                 proc.kill()
             except Exception:
                 pass
+        finally:
+            with self._proc_lock:
+                if self._current_proc is proc:
+                    self._current_proc = None
 
     def _worker(self):
         proc = None
@@ -601,9 +670,11 @@ class SmoothAudioPlayer:
         while True:
             kind, payload = self.q.get()
             if kind == "quit":
-                self._finish_proc(proc)
+                self._finish_proc(proc, wait_timeout=1.5)
                 break
             elif kind == "data":
+                if self.aborting:
+                    continue
                 if proc is None:
                     prebuf.extend(payload)
                     if len(prebuf) >= PREBUFFER_BYTES:
@@ -612,16 +683,21 @@ class SmoothAudioPlayer:
                             proc.stdin.write(prebuf)
                             proc.stdin.flush()
                         except Exception:
-                            self._finish_proc(proc)
+                            self._finish_proc(proc, wait_timeout=1.5)
                             proc = None
                         prebuf.clear()
                 else:
                     try:
                         proc.stdin.write(payload)
                     except Exception:
-                        self._finish_proc(proc)
+                        self._finish_proc(proc, wait_timeout=1.5)
                         proc = None
             elif kind == "end":
+                if self.aborting:
+                    self._finish_proc(proc, wait_timeout=1.5)
+                    proc = None
+                    prebuf.clear()
+                    continue
                 if proc is None and len(prebuf) > 0:
                     proc = self._spawn_paplay()
                     try:
@@ -630,10 +706,26 @@ class SmoothAudioPlayer:
                     except Exception:
                         pass
                     prebuf.clear()
-                self._finish_proc(proc)
+                self._finish_proc(proc, wait_timeout=15)
                 proc = None
                 prebuf.clear()
-                self.loop.call_soon_threadsafe(self.on_utterance_done)
+                if not self.closed:
+                    self.loop.call_soon_threadsafe(self.on_utterance_done)
+
+
+async def _force_close_ws(ws):
+    if ws is None:
+        return
+    try:
+        await asyncio.wait_for(ws.close(), timeout=WS_CLOSE_TIMEOUT_SEC)
+    except Exception:
+        pass
+    try:
+        transport = getattr(ws, "transport", None)
+        if transport is not None and not transport.is_closing():
+            transport.abort()
+    except Exception:
+        pass
 
 
 async def run_conversation_session(ctrl, api_key, stop_event, greet_text=None):
@@ -645,11 +737,14 @@ async def run_conversation_session(ctrl, api_key, stop_event, greet_text=None):
 
     state = {
         "is_speaking": False,
+        "in_tool": False,
         "mute_until": 0.0,
         "last_activity": time.time(),
         "want_end": False,
+        "goodbye_deadline": 0.0,
+        "force_exit": False,
+        "idle_exit": False,
         "got_audio_in_turn": False,
-        "sleep_announced": False,
     }
     loop = asyncio.get_event_loop()
     playback_done_ev = asyncio.Event()
@@ -660,174 +755,203 @@ async def run_conversation_session(ctrl, api_key, stop_event, greet_text=None):
         state["is_speaking"] = False
         state["last_activity"] = time.time()
         playback_done_ev.set()
-        ctrl.set_rgb(0, 200, 100)
+        if not state["want_end"] and not state["force_exit"]:
+            ctrl.set_rgb(0, 200, 100)
         log("Speaker finished -> listening")
 
     player = SmoothAudioPlayer(loop, on_utterance_done)
     mic_proc = None
+    ws = None
 
     log("Connecting to " + REALTIME_MODEL + " ...")
     ctrl.set_rgb(0, 200, 100)
 
     try:
-        async with websockets.connect(url, extra_headers=headers, open_timeout=20, ping_interval=15, ping_timeout=15) as ws:
-            first = json.loads(await asyncio.wait_for(ws.recv(), timeout=10))
-            log("Connected: " + str(first.get("type")))
+        ws = await asyncio.wait_for(
+            websockets.connect(
+                url,
+                extra_headers=headers,
+                open_timeout=WS_OPEN_TIMEOUT_SEC,
+                close_timeout=WS_CLOSE_TIMEOUT_SEC,
+                ping_interval=15,
+                ping_timeout=15,
+            ),
+            timeout=WS_OPEN_TIMEOUT_SEC + 5.0,
+        )
+        first = json.loads(await asyncio.wait_for(ws.recv(), timeout=10.0))
+        log("Connected: " + str(first.get("type")))
 
-            await ws.send(json.dumps({
-                "type": "session.update",
-                "session": {
-                    "modalities": ["text", "audio"],
-                    "instructions": build_system_prompt(ctrl),
-                    "voice": VOICE,
-                    "input_audio_format": "pcm16",
-                    "output_audio_format": "pcm16",
-                    "turn_detection": {
-                        "type": "server_vad",
-                        "threshold": 0.25,
-                        "prefix_padding_ms": 300,
-                        "silence_duration_ms": 650,
-                        "interrupt_response": False,
-                    },
-                    "tools": TOOLS,
+        await asyncio.wait_for(ws.send(json.dumps({
+            "type": "session.update",
+            "session": {
+                "modalities": ["text", "audio"],
+                "instructions": build_system_prompt(ctrl),
+                "voice": VOICE,
+                "input_audio_format": "pcm16",
+                "output_audio_format": "pcm16",
+                "turn_detection": {
+                    "type": "server_vad",
+                    "threshold": 0.25,
+                    "prefix_padding_ms": 300,
+                    "silence_duration_ms": 650,
+                    "interrupt_response": False,
+                },
+                "tools": TOOLS,
+            }
+        })), timeout=WS_SEND_TIMEOUT_SEC)
+        upd = json.loads(await asyncio.wait_for(ws.recv(), timeout=10.0))
+        log("Session configured: " + str(upd.get("type")))
+
+        mic_proc = await asyncio.create_subprocess_exec(
+            "parecord", "--raw", "--rate=16000", "--channels=1", "--format=s16le", "--latency-msec=80",
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        )
+
+        async def safe_send(obj):
+            try:
+                await asyncio.wait_for(ws.send(json.dumps(obj)), timeout=WS_SEND_TIMEOUT_SEC)
+                return True
+            except Exception as e:
+                log("WS send ended: {}: {}".format(type(e).__name__, e))
+                state["force_exit"] = True
+                return False
+
+        if greet_text:
+            state["is_speaking"] = True
+            state["got_audio_in_turn"] = False
+            state["last_activity"] = time.time()
+            playback_done_ev.clear()
+            ok1 = await safe_send({
+                "type": "conversation.item.create",
+                "item": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": greet_text}]
                 }
-            }))
-            upd = json.loads(await asyncio.wait_for(ws.recv(), timeout=10))
-            log("Session configured: " + str(upd.get("type")))
-
-            mic_proc = await asyncio.create_subprocess_exec(
-                "parecord", "--raw", "--rate=16000", "--channels=1", "--format=s16le", "--latency-msec=80",
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
-            )
-
-            async def safe_send(obj):
-                try:
-                    await ws.send(json.dumps(obj))
-                    return True
-                except Exception as e:
-                    log("WS send ended: " + str(e))
-                    state["want_end"] = True
-                    return False
-
-            if greet_text:
-                state["is_speaking"] = True
-                state["got_audio_in_turn"] = False
-                playback_done_ev.clear()
-                await safe_send({
-                    "type": "conversation.item.create",
-                    "item": {
-                        "type": "message",
-                        "role": "user",
-                        "content": [{"type": "input_text", "text": greet_text}]
-                    }
-                })
+            })
+            if ok1:
                 await safe_send({"type": "response.create"})
 
-            async def mic_task():
-                chunk_bytes = 3200
-                was_muted = True
-                while not stop_event.is_set() and not state["want_end"]:
-                    data = await mic_proc.stdout.read(chunk_bytes)
-                    if not data:
+        async def mic_task():
+            chunk_bytes = 3200
+            was_muted = True
+            stalled_reads = 0
+            while not stop_event.is_set() and not state["force_exit"]:
+                try:
+                    data = await asyncio.wait_for(mic_proc.stdout.read(chunk_bytes), timeout=MIC_READ_TIMEOUT_SEC)
+                except asyncio.TimeoutError:
+                    stalled_reads += 1
+                    if stalled_reads >= 3:
+                        log("Mic stream stalled -> exiting session")
+                        state["force_exit"] = True
                         break
-                    now = time.time()
-                    if state["is_speaking"] or now < state["mute_until"]:
-                        was_muted = True
-                        continue
-                    if was_muted:
-                        was_muted = False
-                        await safe_send({"type": "input_audio_buffer.clear"})
-                    ok = await safe_send({
-                        "type": "input_audio_buffer.append",
-                        "audio": base64.b64encode(data).decode("ascii"),
-                    })
-                    if not ok:
+                    continue
+                stalled_reads = 0
+                if not data:
+                    break
+                now = time.time()
+                # Stay muted during AI speech or graceful goodbye so recv_task can finish farewell audio
+                if state["is_speaking"] or state["want_end"] or now < state["mute_until"]:
+                    was_muted = True
+                    continue
+                if was_muted:
+                    was_muted = False
+                    if not await safe_send({"type": "input_audio_buffer.clear"}):
                         break
+                ok = await safe_send({
+                    "type": "input_audio_buffer.append",
+                    "audio": base64.b64encode(data).decode("ascii"),
+                })
+                if not ok:
+                    break
 
-            async def watchdog_task():
-                while not stop_event.is_set() and not state["want_end"]:
-                    await asyncio.sleep(0.4)
-                    code = read_wonderecho()
-                    if code == EMERGENCY_STOP_ID:
-                        log("WonderEcho STOP (0x09) -> emergency stop & standby")
-                        ctrl.emergency_stop()
-                        state["want_end"] = True
-                        break
-                    if not state["is_speaking"] and (time.time() - state["last_activity"]) > IDLE_TIMEOUT_SEC:
-                        if not state["sleep_announced"]:
-                            state["sleep_announced"] = True
-                            state["is_speaking"] = True
-                            state["want_end"] = True
-                            log("Idle timeout -> announcing standby")
-                            await safe_send({
-                                "type": "conversation.item.create",
-                                "item": {
-                                    "type": "message",
-                                    "role": "user",
-                                    "content": [{"type": "input_text", "text": "系统提示：长时间无人说话，请用一句简短的话告诉主人你先回待机休息了，需要时再叫你。"}]
-                                }
-                            })
-                            await safe_send({"type": "response.create"})
-                            await asyncio.sleep(8.0)
-                        break
+        async def watchdog_task():
+            while not stop_event.is_set() and not state["force_exit"]:
+                await asyncio.sleep(0.4)
+                code = read_wonderecho()
+                if code == EMERGENCY_STOP_ID:
+                    log("WonderEcho STOP (0x09) -> emergency stop & standby")
+                    ctrl.emergency_stop()
+                    state["force_exit"] = True
+                    break
+                now = time.time()
+                if state["want_end"] and state["goodbye_deadline"] > 0 and now > state["goodbye_deadline"]:
+                    log("Goodbye wait timeout -> forcing standby")
+                    state["force_exit"] = True
+                    break
+                if state["is_speaking"] and not state["in_tool"] and (now - state["last_activity"]) > SPEAKING_STALL_TIMEOUT_SEC:
+                    log("AI response stalled ({:.0f}s) -> returning to standby".format(SPEAKING_STALL_TIMEOUT_SEC))
+                    state["force_exit"] = True
+                    break
+                if not state["is_speaking"] and not state["want_end"] and (now - state["last_activity"]) > IDLE_TIMEOUT_SEC:
+                    log("Idle timeout ({:.0f}s) -> returning to standby (local chime)".format(IDLE_TIMEOUT_SEC))
+                    state["idle_exit"] = True
+                    state["force_exit"] = True
+                    break
 
-            async def recv_task():
-                async for raw in ws:
-                    if stop_event.is_set():
-                        break
-                    ev = json.loads(raw)
-                    etype = ev.get("type", "")
+        async def recv_task():
+            async for raw in ws:
+                if stop_event.is_set() or state["force_exit"]:
+                    break
+                ev = json.loads(raw)
+                etype = ev.get("type", "")
 
-                    if etype == "input_audio_buffer.speech_started":
+                if etype == "input_audio_buffer.speech_started":
+                    state["last_activity"] = time.time()
+                    ctrl.set_rgb(0, 120, 255)
+                    log("User speech started")
+
+                elif etype == "input_audio_buffer.speech_stopped":
+                    state["last_activity"] = time.time()
+                    log("User speech stopped")
+
+                elif etype == "conversation.item.input_audio_transcription.completed":
+                    tr = ev.get("transcript", "").strip()
+                    if tr:
+                        log("USER: " + tr)
+                        append_history("user", tr)
+
+                elif etype == "response.created":
+                    state["is_speaking"] = True
+                    state["got_audio_in_turn"] = False
+                    state["last_activity"] = time.time()
+                    playback_done_ev.clear()
+                    ctrl.set_rgb(180, 60, 255)
+
+                elif etype in ("response.audio.delta", "response.output_audio.delta"):
+                    b64 = ev.get("delta", "")
+                    if b64:
+                        state["got_audio_in_turn"] = True
                         state["last_activity"] = time.time()
-                        ctrl.set_rgb(0, 120, 255)
-                        log("User speech started")
+                        player.push(base64.b64decode(b64))
 
-                    elif etype == "input_audio_buffer.speech_stopped":
-                        state["last_activity"] = time.time()
-                        log("User speech stopped")
+                elif etype in ("response.audio_transcript.done", "response.output_audio_transcript.done"):
+                    tr = ev.get("transcript", "").strip()
+                    if tr:
+                        log("AI: " + tr)
+                        append_history("assistant", tr)
 
-                    elif etype == "conversation.item.input_audio_transcription.completed":
-                        tr = ev.get("transcript", "").strip()
-                        if tr:
-                            log("USER: " + tr)
-                            append_history("user", tr)
+                elif etype == "response.function_call_arguments.done":
+                    name = ev.get("name")
+                    call_id = ev.get("call_id")
+                    raw_args = ev.get("arguments", "{}")
+                    try:
+                        args = json.loads(raw_args) if raw_args else {}
+                    except Exception:
+                        args = {}
+                    log("TOOL_CALL: {}({})".format(name, args))
 
-                    elif etype == "response.created":
-                        state["is_speaking"] = True
-                        state["got_audio_in_turn"] = False
-                        state["last_activity"] = time.time()
-                        playback_done_ev.clear()
-                        ctrl.set_rgb(180, 60, 255)
-
-                    elif etype in ("response.audio.delta", "response.output_audio.delta"):
-                        b64 = ev.get("delta", "")
-                        if b64:
-                            state["got_audio_in_turn"] = True
-                            player.push(base64.b64decode(b64))
-
-                    elif etype in ("response.audio_transcript.done", "response.output_audio_transcript.done"):
-                        tr = ev.get("transcript", "").strip()
-                        if tr:
-                            log("AI: " + tr)
-                            append_history("assistant", tr)
-
-                    elif etype == "response.function_call_arguments.done":
-                        name = ev.get("name")
-                        call_id = ev.get("call_id")
-                        raw_args = ev.get("arguments", "{}")
+                    if state["got_audio_in_turn"]:
+                        player.end_utterance()
                         try:
-                            args = json.loads(raw_args) if raw_args else {}
-                        except Exception:
-                            args = {}
-                        log("TOOL_CALL: {}({})".format(name, args))
+                            await asyncio.wait_for(playback_done_ev.wait(), timeout=15.0)
+                        except asyncio.TimeoutError:
+                            log("Playback wait timeout before tool call")
+                        state["got_audio_in_turn"] = False
 
-                        if state["got_audio_in_turn"]:
-                            player.end_utterance()
-                            await playback_done_ev.wait()
-                            state["got_audio_in_turn"] = False
-
-                        state["is_speaking"] = True
+                    state["is_speaking"] = True
+                    state["in_tool"] = True
+                    try:
                         if name == "look_camera":
                             result = await loop.run_in_executor(None, look_camera_real, ctrl, api_key, args.get("question", ""))
                         elif name == "move_chassis":
@@ -875,57 +999,72 @@ async def run_conversation_session(ctrl, api_key, stop_event, greet_text=None):
                             result = {"ok": True, "color": args.get("color")}
                         elif name == "end_conversation":
                             state["want_end"] = True
+                            state["goodbye_deadline"] = time.time() + GOODBYE_MAX_WAIT_SEC
                             result = {"ok": True, "status": "ending_after_goodbye"}
                         else:
                             result = {"ok": False, "error": "unknown tool " + str(name)}
+                    finally:
+                        state["in_tool"] = False
+                        state["last_activity"] = time.time()
 
-                        log("TOOL_RESULT: " + str(result))
-                        await safe_send({
-                            "type": "conversation.item.create",
-                            "item": {
-                                "type": "function_call_output",
-                                "call_id": call_id,
-                                "output": json.dumps(result, ensure_ascii=False),
-                            }
-                        })
+                    log("TOOL_RESULT: " + str(result))
+                    ok_out = await safe_send({
+                        "type": "conversation.item.create",
+                        "item": {
+                            "type": "function_call_output",
+                            "call_id": call_id,
+                            "output": json.dumps(result, ensure_ascii=False),
+                        }
+                    })
+                    if ok_out:
                         await safe_send({"type": "response.create"})
+                    else:
+                        break
 
-                    elif etype == "response.done":
-                        if state["got_audio_in_turn"]:
-                            player.end_utterance()
-                            if state["want_end"]:
-                                await playback_done_ev.wait()
-                                break
+                elif etype == "response.done":
+                    state["last_activity"] = time.time()
+                    if state["got_audio_in_turn"]:
+                        player.end_utterance()
+                        if state["want_end"]:
+                            try:
+                                await asyncio.wait_for(playback_done_ev.wait(), timeout=GOODBYE_MAX_WAIT_SEC)
+                            except asyncio.TimeoutError:
+                                pass
+                            break
+                    else:
+                        if not state["want_end"]:
+                            outputs = ev.get("response", {}).get("output", [])
+                            has_fc = any(o.get("type") == "function_call" for o in outputs)
+                            if not has_fc:
+                                on_utterance_done()
                         else:
-                            if not state["want_end"]:
-                                outputs = ev.get("response", {}).get("output", [])
-                                has_fc = any(o.get("type") == "function_call" for o in outputs)
-                                if not has_fc:
-                                    on_utterance_done()
-                            else:
-                                break
+                            break
 
-                    elif etype == "error":
-                        log("API_ERROR: " + json.dumps(ev, ensure_ascii=False))
+                elif etype == "error":
+                    log("API_ERROR: " + json.dumps(ev, ensure_ascii=False))
 
-            tasks = [
-                asyncio.ensure_future(mic_task()),
-                asyncio.ensure_future(recv_task()),
-                asyncio.ensure_future(watchdog_task()),
-            ]
-            done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-            for p in pending:
-                p.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
+        tasks = [
+            asyncio.ensure_future(mic_task()),
+            asyncio.ensure_future(recv_task()),
+            asyncio.ensure_future(watchdog_task()),
+        ]
+        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for p in pending:
+            p.cancel()
+        try:
+            await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), timeout=3.0)
+        except asyncio.TimeoutError:
+            log("Task teardown timeout -> forcing cleanup")
 
     except Exception as e:
         log("Session error: {}: {}".format(type(e).__name__, e))
     finally:
+        await _force_close_ws(ws)
         player.stop()
         if mic_proc is not None and mic_proc.returncode is None:
             try:
                 mic_proc.terminate()
-                await asyncio.wait_for(mic_proc.wait(), timeout=2)
+                await asyncio.wait_for(mic_proc.wait(), timeout=2.0)
             except Exception:
                 try:
                     mic_proc.kill()
@@ -933,6 +1072,14 @@ async def run_conversation_session(ctrl, api_key, stop_event, greet_text=None):
                     pass
         ctrl.stop_wheels()
         ctrl.set_rgb(0, 20, 40)
+        if state["idle_exit"] and not stop_event.is_set():
+            try:
+                await asyncio.wait_for(
+                    loop.run_in_executor(None, play_local_chime, [(660, 0.12), (0, 0.04), (440, 0.16)]),
+                    timeout=4.0,
+                )
+            except Exception:
+                pass
         log("Session closed; back to dual-mode standby.")
 
 
@@ -954,7 +1101,7 @@ async def main():
 
     if args.direct:
         api_key = load_api_key()
-        log("READY_DIRECT_V5 starting online conversation immediately")
+        log("READY_DIRECT_V5.1 starting online conversation immediately")
         await run_conversation_session(
             ctrl, api_key, stop_event,
             greet_text="用一句简短活泼的话跟主人打个招呼。"
@@ -962,7 +1109,7 @@ async def main():
         ctrl.set_rgb(0, 0, 0)
         return
 
-    log("READY_DUALMODE_V5 standby (0x1A/0xB2 -> Bailian AI | 96 cmds -> 100% offline | 0x09 -> STOP)")
+    log("READY_DUALMODE_V5.1 standby (0x1A/0xB2 -> Bailian AI | 96 cmds -> 100% offline | 0x09 -> STOP | idle={:.0f}s)".format(IDLE_TIMEOUT_SEC))
     ctrl.set_rgb(0, 20, 40)
 
     while not stop_event.is_set():

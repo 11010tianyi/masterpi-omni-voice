@@ -98,7 +98,7 @@ MASTERPI_HOST=pi@192.168.31.210 ./scripts/install_service.sh
 ```text
 masterpi-omni-voice/
 ├── src/
-│   ├── assistant.py           # v5 双模式主程序（路由 + 百炼实时语音 + 持久化记忆 + 真实视觉）
+│   ├── assistant.py           # v5.1 双模式主程序（路由 + 百炼实时语音 + 弱网防卡死加固 + 持久化记忆 + 真实视觉）
 │   └── offline_commands.py    # 全部 100 条 WonderEcho 离线命令词引擎（含完整 6 幕 2 分钟独舞）
 ├── scripts/
 │   ├── deploy.sh              # 一键同步部署与重启脚本
