@@ -1,6 +1,6 @@
 # 幻尔 MasterPi AI 语音视觉机械臂小车 · 用户手册
 
-> **当前版本**：`v1.2`（对应主程序 `assistant.py v5` + `offline_commands.py`）  
+> **当前版本**：`v1.3`（对应主程序 `assistant.py v5` + `offline_commands.py` + `systemd` 开机自启）  
 > **最后更新**：2026-12-17  
 > **维护约定**：后续每次新增或调整对话、离线口令、视觉、机械臂、底盘或唤醒功能时，同步迭代本手册与树莓派副本 `/home/pi/masterpi_voice/USER_MANUAL.md`。
 
@@ -179,7 +179,7 @@ flowchart LR
 | **🐱 1–5 逗猫专场** | **动作一**(`0x80`) / **动作二**(`0x81`) / **动作三**(`0x82`) / **动作四**(`0x83`) / **动作五**(`0x84`) | ① 夹子高频连抓 5 下 ② 潜伏摇摆突袭抓 4 下 ③ 蛇形大幅慢扫诱猫 ④ 原地转 1 圈 + 挥爪 ⑤ 原地转 3 圈 + 5 号大臂上下挥舞 |
 | **🚗 6–10 精准走位** | **动作六**(`0x85`) / **动作七**(`0x86`) / **动作八**(`0x87`) / **动作九**(`0x88`) / **动作十**(`0x89`) | ⑥ 自动避障前进 1 米 ⑦ 自动避障前进 2 米 ⑧ 纯左横移 40 cm ⑨ 纯右横移 40 cm ⑩ 原地 180° 掉头 |
 | **📷 11–15 视角与拍照** | **动作十一**(`0xA1`) / **动作十二**(`0xA2`) / **动作十三**(`0xA3`) / **动作十四**(`0xA4`) / **动作十五**(`0xA5`) | ⑪ 向左看 45° 保持 ⑫ 向右看 45° 保持 ⑬ 抬头仰视保持 ⑭ 左中右全景三向拍照存盘 ⑮ 立即拍当前画面存盘（存 `/home/pi/masterpi_voice/photos/`） |
-| **🦾 16–20 表演与特技** | **动作十六**(`0xA6`) / **动作十七**(`0xA7`) / **动作十八**(`0xA8`) / **动作十九**(`0xA9`) / **动作二十**(`0xAA`) | ⑯ 30 秒精华独舞 ⑰ 2 分钟完整独舞 ⑱ 5 号大臂上下大幅挥 5 下 ⑲ 精准点头 5 下 ⑳ 高举欢呼鼓掌 6 下 |
+| **🦾 16–20 表演与特技** | **动作十六**(`0xA6`) / **动作十七**(`0xA7`) / **动作十八**(`0xA8`) / **动作十九**(`0xA9`) / **动作二十**(`0xAA`) | ⑯ 30 秒精华独舞 ⑰ **完整 6 幕 2 分钟机械臂独舞**（苏醒打招呼→猫猫雷达→机械波浪→逗猫伏击→8 字指挥家→欢呼鞠躬，轮子不动，随时喊“停下”打断） ⑱ 5 号大臂上下大幅挥 5 下 ⑲ 精准点头 5 下 ⑳ 高举欢呼鼓掌 6 下 |
 | **💡 21–25 状态与氛围** | **动作二十一**(`0xAB`) / **动作二十二**(`0xAC`) / **动作二十三**(`0xAD`) / **动作二十四**(`0xAE`) / **动作二十五**(`0xAF`) | ㉑ 纯离线数字语音报当前电压（如“七、五”=7.5V） ㉒ 离线测距报障 ㉓ 警灯红蓝爆闪 8 秒 ㉔ 暖黄小夜灯 ㉕ 紫青梦幻呼吸灯 |
 | **⚙️ 26–30 安全与模式** | **动作二十六**(`0xB0`) / **动作二十七**(`0xB1`) / **动作二十八**(`0xB2`) / **动作二十九**(`0xB3`) / **动作三十**(`0xB4`) | ㉖ **一键锁死底盘轮子**（放书桌前喊，红灯闪 2 下，离线+在线均禁动轮） ㉗ **一键解锁底盘轮子**（放地面后喊，绿灯闪 2 下） ㉘ 联网大模型备用入口 ㉙ 静默休眠关灯 ㉚ 全车一键自检（绿/黄/红灯指示健康度） |
 
@@ -197,21 +197,26 @@ flowchart LR
 
 ---
 
-## 6. 运维与排查速查
+## 6. 开机自启服务与运维速查（v1.3 新增）
 
-- **程序目录**：`/home/pi/masterpi_voice/`（`assistant.py`、`offline_commands.py`、`memory.json`、`state.json`、`photos/`、`USER_MANUAL.md`）
+小车已配置两项 `systemd` 开机自启服务，**通电开机约 30 秒后超声波亮暗蓝灯即可直接喊“茉莉黑茶”使用，无需每次手动 SSH 启动**：
+- **`masterpi-omnivoice.service`**：开机自动等待 `MasterPi.py (9030)` 与 PulseAudio 就绪、自动静音微雪 `Mic Playback` 防啸叫，并启动双模式语音助手（异常退出自动拉起）。
+- **`masterpi-wifi-nopowersave.service`**：开机自动执行 `iwconfig wlan0 power off`，防止树莓派 Wi-Fi 省电导致卡顿掉线。
+
+- **程序目录**：`/home/pi/masterpi_voice/`（`assistant.py`、`offline_commands.py`、`run_service.sh`、`memory.json`、`state.json`、`photos/`、`USER_MANUAL.md`）
 - **密钥文件**：`/home/pi/.masterpi_voice.env`（`0600` 权限，绝不入文档与记忆）
-- **运行日志**：`/tmp/masterpi_voice.log`
+- **运行日志**：`journalctl -u masterpi-omnivoice` 与 `/tmp/masterpi_voice.log`
 
 ```bash
-# 查看运行状态与实时日志
-ssh pi@192.168.31.210 'ps -fp $(cat /tmp/masterpi_voice.pid); tail -n 30 /tmp/masterpi_voice.log'
+# 查看开机自启服务状态与实时日志
+ssh pi@192.168.31.210 'sudo systemctl status masterpi-omnivoice --no-pager; tail -n 30 /tmp/masterpi_voice.log'
 
-# 重启双模式主程序
-ssh pi@192.168.31.210 'kill $(cat /tmp/masterpi_voice.pid) 2>/dev/null || true; sleep 0.8; setsid env XDG_RUNTIME_DIR=/run/user/1000 python3 -u /home/pi/masterpi_voice/assistant.py > /tmp/masterpi_voice.log 2>&1 < /dev/null & echo $! > /tmp/masterpi_voice.pid'
+# 重启 / 停止 / 启动语音助手服务
+ssh pi@192.168.31.210 'sudo systemctl restart masterpi-omnivoice'
+ssh pi@192.168.31.210 'sudo systemctl stop masterpi-omnivoice'
 
-# 关闭树莓派 Wi-Fi 省电防卡顿
-ssh pi@192.168.31.210 'sudo iwconfig wlan0 power off'
+# 查看 Wi-Fi 省电是否已关闭
+ssh pi@192.168.31.210 '/sbin/iwconfig wlan0 | grep -iE "Power Management|Signal"'
 ```
 
 ---
@@ -220,6 +225,7 @@ ssh pi@192.168.31.210 'sudo iwconfig wlan0 power off'
 
 | 版本 | 日期 | 变更摘要 |
 |---|---|---|
+| **v1.3** | 2026-12-17 | ① 动作十七（`0xA7`）升级为完整 **6 幕 2 分钟机械臂独舞**（苏醒打招呼→猫猫雷达→机械波浪→逗猫伏击→8 字指挥家→欢呼鞠躬，轮子锁死、随时可喊“停下”打断）；② 新增一键 `systemd` 开机自启服务（`masterpi-omnivoice.service` + `masterpi-wifi-nopowersave.service`），支持开机自动等待 RPC/PulseAudio 就绪、自动防啸叫配置、自动关闭 Wi-Fi 省电与崩溃自愈；③ 独立开源仓库 `masterpi-omni-voice` 建仓并发布至 GitHub。 |
 | **v1.2** | 2026-12-17 | 升级至 **`assistant.py v5` + `offline_commands.py`** 双模式路由引擎：① 100% 实装 WonderEcho 全部 **100 条离线命令词（99 个唯一指令码）**，仅 `0x1A`（你好）与 `0xB2`（动作二十八）联网接阿里百炼，其余 96 个码纯离线 0 费用秒执行；② 10 条智能家居预留口令改造为实体快捷开关，30 个万能槽位按六大主题全套编排；③ 新增离线+在线共享的持久化**语音一键锁轮/解锁轮**（动作二十六/二十七）与速度档位/音量持久化（`state.json`）；④ 新增本地全景/即时拍照存盘（`photos/`）与纯离线电压数字播报。 |
 | **v1.1** | 2026-12-17 | 升级至 `assistant.py v4`：新增本地持久化双层记忆（`memory.json`：最近 16 轮跨会话恢复 + `remember_fact`/`forget_fact`）；机械臂支持精准次数/速度及 `move_arm_servos` 自由舵机直控；远场收音优化（麦 95%、VAD 0.25、90 秒休眠语音提醒）；底盘单次旋转上限放宽至 5 圈（1800°）。 |
 | **v1.0** | 2026-12-17 | 首版完整上线（`assistant.py v3`）：WonderEcho（“茉莉黑茶 → 你好”）唤醒 + 微雪 PulseAudio 原生预缓冲无卡顿半双工对话 + `qwen3.8-omni-flash-realtime` + 真实视觉 `qwen3.5-omni-flash` + 解锁麦克纳姆轮避障底盘 + I2C `0x7A` 机械臂 + 准确报时 + 防误唤醒规则。 |

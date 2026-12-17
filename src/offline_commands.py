@@ -563,6 +563,154 @@ class OfflineController:
             self.rest_arm()
             self.set_rgb(0, 20, 40)
 
+    def _arm_dance_six_acts(self, duration_sec=120.0):
+        """Full 6-act 2-minute robotic arm solo performance (wheels strictly locked; cancellable anytime)."""
+        t0 = time.time()
+        t_end = t0 + duration_sec
+
+        def wait_t(sec):
+            rem = t_end - time.time()
+            if rem <= 0 or self.cancel_event.is_set():
+                return True
+            return self.sleep_c(min(sec, rem))
+
+        try:
+            self.stop_wheels()
+            # Act 1 (0-20s): Wake up, stretch & wave hello
+            self.set_rgb(255, 180, 40)
+            self.move_arm(1200, s6=1500, s5=1380, s4=1950, s3=1050, s1=1800)
+            if wait_t(1.4): return
+            self.move_arm(800, s5=1440, s4=1850, s3=1250, s1=2250)
+            if wait_t(1.0): return
+            for _ in range(2):
+                self.move_arm(450, s3=820, s1=1600)
+                if wait_t(0.55): return
+                self.move_arm(450, s3=1250, s1=2200)
+                if wait_t(0.55): return
+            self.move_arm(900, s6=1150, s5=1250, s4=2100, s3=950)
+            if wait_t(1.1): return
+            self.move_arm(1200, s6=1850, s5=1250, s4=2100, s3=950)
+            if wait_t(1.4): return
+            self.move_arm(800, s6=1500, s5=1350, s4=2000, s3=1100)
+            if wait_t(1.0): return
+            while (time.time() - t0) < 20.0 and not self.cancel_event.is_set():
+                self.move_arm(350, s6=1380, s3=1250, s1=2250)
+                if wait_t(0.45): return
+                self.move_arm(350, s6=1620, s3=950, s1=1550)
+                if wait_t(0.45): return
+
+            # Act 2 (20-40s): Curious Cat-Radar Scan
+            self.set_rgb(0, 210, 255)
+            scan_pts = [
+                (1020, 1000, 2250, 800), (1280, 1280, 2000, 1150),
+                (1500, 900, 2350, 750), (1750, 1320, 1950, 1200),
+                (1980, 1050, 2200, 850), (1500, 1200, 2100, 1000),
+            ]
+            idx = 0
+            while (time.time() - t0) < 40.0 and not self.cancel_event.is_set():
+                p6, p5, p4, p3 = scan_pts[idx % len(scan_pts)]
+                idx += 1
+                self.move_arm(900, s6=p6, s5=p5, s4=p4, s3=p3, s1=1550)
+                if wait_t(1.05): return
+                for _ in range(2):
+                    self.move_arm(180, s1=2250, s3=p3 + 150)
+                    if wait_t(0.25): return
+                    self.move_arm(180, s1=1550, s3=p3)
+                    if wait_t(0.25): return
+
+            # Act 3 (40-60s): Robot Wave & Pop Dance
+            self.set_rgb(220, 40, 255)
+            self.move_arm(700, s6=1500, s5=1150, s4=2100, s3=1000, s1=1500)
+            if wait_t(0.8): return
+            beat = 0
+            while (time.time() - t0) < 60.0 and not self.cancel_event.is_set():
+                b = beat % 6
+                if b == 0:
+                    self.move_arm(380, s5=1420, s4=2350, s3=720, s6=1320, s1=2250)
+                elif b == 1:
+                    self.move_arm(380, s5=1200, s4=1880, s3=950, s6=1500, s1=1550)
+                elif b == 2:
+                    self.move_arm(380, s5=860, s4=1950, s3=1320, s6=1680, s1=2250)
+                elif b == 3:
+                    self.move_arm(380, s5=1100, s4=2380, s3=1100, s6=1500, s1=1550)
+                elif b == 4:
+                    self.move_arm(320, s5=1400, s4=2000, s3=780, s6=1220, s1=2300)
+                else:
+                    self.move_arm(320, s5=920, s4=2250, s3=1220, s6=1780, s1=1500)
+                beat += 1
+                if wait_t(0.45): return
+
+            # Act 4 (60-80s): Cat-Teaser Stalk & Snap
+            mv = self.read_battery_mv()
+            if mv and mv < 6500:
+                self.log("Low battery during 6-act dance; stopping gracefully")
+                return
+            self.set_rgb(40, 255, 110)
+            side = 1
+            while (time.time() - t0) < 80.0 and not self.cancel_event.is_set():
+                self.move_arm(1400, s6=1500 + side * 280, s5=840, s4=2360, s3=720, s1=1550)
+                if wait_t(1.6): return
+                self.move_arm(500, s6=1500 + side * 180, s3=880)
+                if wait_t(0.6): return
+                self.move_arm(500, s6=1500 + side * 320, s3=720)
+                if wait_t(0.6): return
+                self.move_arm(280, s6=1500, s5=1400, s4=1920, s3=1200, s1=2300)
+                if wait_t(0.35): return
+                for _ in range(4):
+                    self.move_arm(110, s1=1500)
+                    if wait_t(0.14): return
+                    self.move_arm(110, s1=2300)
+                    if wait_t(0.14): return
+                side *= -1
+                if wait_t(0.4): return
+
+            # Act 5 (80-100s): Smooth Figure-8 Conductor
+            colors = [(255, 60, 60), (255, 160, 30), (60, 180, 255), (180, 80, 255)]
+            step = 0
+            t_act5 = time.time()
+            while (time.time() - t0) < 100.0 and not self.cancel_event.is_set():
+                dt = time.time() - t_act5
+                if step % 12 == 0:
+                    self.set_rgb(*colors[(step // 12) % len(colors)])
+                s6 = 1500 + 420 * math.sin(dt * 1.1)
+                s5 = 1120 + 280 * math.sin(dt * 2.2)
+                s4 = 2120 - 240 * math.cos(dt * 2.2)
+                s3 = 980 + 240 * math.cos(dt * 1.1)
+                s1 = 1900 + 360 * math.sin(dt * 3.3)
+                self.move_arm(220, s6=s6, s5=s5, s4=s4, s3=s3, s1=s1)
+                step += 1
+                if wait_t(0.18): return
+
+            # Act 6 (100-120s): Cheer, Applause, Bow & Finale
+            self.set_rgb(255, 220, 120)
+            self.move_arm(900, s6=1500, s5=1440, s4=1860, s3=1280, s1=2280)
+            if wait_t(1.0): return
+            for _ in range(6):
+                self.move_arm(140, s1=1520, s6=1420)
+                if wait_t(0.18): return
+                self.move_arm(140, s1=2280, s6=1580)
+                if wait_t(0.18): return
+            self.move_arm(1000, s6=1080, s5=1360, s4=1950, s3=1150, s1=2100)
+            if wait_t(1.1): return
+            self.move_arm(1600, s6=1920, s5=1360, s4=1950, s3=1150, s1=2100)
+            if wait_t(1.7): return
+            self.move_arm(900, s6=1500, s5=1360, s4=1950, s3=1150, s1=1800)
+            if wait_t(1.0): return
+            for _ in range(2):
+                self.move_arm(1100, s5=920, s4=2320, s3=720, s1=1500)
+                if wait_t(1.4): return
+                self.move_arm(1000, s5=1350, s4=1950, s3=1150, s1=2000)
+                if wait_t(1.2): return
+            while (time.time() - t0) < 118.5 and not self.cancel_event.is_set():
+                self.move_arm(700, s6=1360, s5=1150, s4=2150, s3=1050, s1=1700)
+                if wait_t(0.8): return
+                self.move_arm(700, s6=1640, s5=1150, s4=2150, s3=1050, s1=2050)
+                if wait_t(0.8): return
+        finally:
+            self.stop_wheels()
+            self.rest_arm()
+            self.set_rgb(0, 20, 40)
+
     def _spin_and_wave(self, circles=1, wave_servo=1):
         if not self._can_drive():
             return
@@ -999,8 +1147,8 @@ class OfflineController:
         # --- 主题四 (16-20): 机械臂表演与单关节特技 ---
         elif code == 0xA6:  # 动作十六: 30 秒精华版独舞
             self._arm_dance(30.0)
-        elif code == 0xA7:  # 动作十七: 2 分钟完整独舞
-            self._arm_dance(120.0)
+        elif code == 0xA7:  # 动作十七: 2 分钟完整 6 幕独舞
+            self._arm_dance_six_acts(120.0)
         elif code == 0xA8:  # 动作十八: 5 号大臂上下大幅挥动 5 下
             for _ in range(5):
                 if self.cancel_event.is_set(): break

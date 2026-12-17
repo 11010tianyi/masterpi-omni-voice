@@ -70,15 +70,18 @@ EOF
 chmod 600 /home/pi/.masterpi_voice.env
 ```
 
-### 2. 本地校验与一键部署到树莓派
+### 2. 本地校验、一键部署并安装开机自启
 在开发机（已配置树莓派 SSH 免密）执行：
 
 ```bash
 # 运行语法与 99 个离线指令码覆盖自检
 python3 scripts/verify_coverage.py
 
-# 推送代码与文档至树莓派并启动双模式后台守护进程
+# 推送代码与文档至树莓派
 MASTERPI_HOST=pi@192.168.31.210 ./scripts/deploy.sh
+
+# 安装开机自启 systemd 服务（含开机自动关闭 wlan0 省电模式）
+MASTERPI_HOST=pi@192.168.31.210 ./scripts/install_service.sh
 ```
 
 ### 3. 开始使用
@@ -96,12 +99,17 @@ MASTERPI_HOST=pi@192.168.31.210 ./scripts/deploy.sh
 masterpi-omni-voice/
 ├── src/
 │   ├── assistant.py           # v5 双模式主程序（路由 + 百炼实时语音 + 持久化记忆 + 真实视觉）
-│   └── offline_commands.py    # 全部 100 条 WonderEcho 离线命令词执行引擎
+│   └── offline_commands.py    # 全部 100 条 WonderEcho 离线命令词引擎（含完整 6 幕 2 分钟独舞）
 ├── scripts/
 │   ├── deploy.sh              # 一键同步部署与重启脚本
+│   ├── install_service.sh     # 一键安装 systemd 开机自启与关闭 Wi-Fi 省电服务
+│   ├── run_service.sh         # systemd 启动包装脚本（等待 RPC/PulseAudio 就绪与声卡防啸叫）
 │   └── verify_coverage.py     # 指令码覆盖率与语法自检脚本
+├── systemd/
+│   ├── masterpi-omnivoice.service
+│   └── masterpi-wifi-nopowersave.service
 └── docs/
-    ├── USER_MANUAL.md         # 完整用户手册（含 100 条口令速查表与运维指南）
+    ├── USER_MANUAL.md         # 完整用户手册（含 100 条口令速查表与 systemd 运维指南）
     ├── HARDWARE_NOTES.md      # 硬件踩坑记录（I2C 0x7A、微雪防啸叫、WonderEcho 协议、Wi-Fi 调优）
     └── WONDERECHO_DESIGN.md   # 100 条离线命令词完整设计说明
 ```

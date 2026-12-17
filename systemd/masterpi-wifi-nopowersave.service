@@ -1,0 +1,12 @@
+[Unit]
+Description=Disable Raspberry Pi wlan0 Wi-Fi Power Management for low-latency voice streaming
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c '/sbin/iwconfig wlan0 power off || true'
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

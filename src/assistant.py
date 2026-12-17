@@ -188,9 +188,18 @@ TOOLS = [
 ]
 
 
+LOG_FILE = "/tmp/masterpi_voice.log"
+
+
 def log(msg):
     ts = time.strftime("%H:%M:%S")
-    print("[{}] {}".format(ts, msg), flush=True)
+    line = "[{}] {}".format(ts, msg)
+    print(line, flush=True)
+    try:
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except Exception:
+        pass
 
 
 # ==================== Persistent 2-Layer Memory ====================
