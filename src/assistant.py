@@ -1,7 +1,7 @@
 #!/usr/bin/python3
 # -*- coding: utf-8 -*-
 """
-MasterPi Dual-Mode Offline + Online AI Assistant (v5.1 / Manual v1.3.1)
+MasterPi Dual-Mode Offline + Online AI Assistant (v5.2 / Manual v1.3.2)
 Dual-Mode Routing on WonderEcho I2C 0x34 (reg 0x64):
   - 0x09 (停止 / 停下): Global highest-priority emergency stop (halts wheels, offline actions,
     MasterPi builtin visual modes, and exits active AI conversation).
@@ -52,14 +52,17 @@ VOICE = "Tina"
 IDLE_TIMEOUT_SEC = float(os.environ.get("MASTERPI_IDLE_TIMEOUT_SEC", "90.0"))
 ECHO_COOLDOWN_SEC = 0.30
 PREBUFFER_BYTES = 14400  # 300ms @ 24kHz mono S16_LE
+MIC_CHUNK_BYTES = 6400   # 200ms @ 16kHz mono S16_LE (5 packets/s, halves Wi-Fi TX contention)
 MAX_HISTORY_TURNS = 16
 MAX_FACTS = 50
 WS_OPEN_TIMEOUT_SEC = 15.0
-WS_SEND_TIMEOUT_SEC = 5.0
+WS_HANDSHAKE_TIMEOUT_SEC = 15.0
+WS_SEND_TIMEOUT_SEC = 8.0
 WS_CLOSE_TIMEOUT_SEC = 3.0
 MIC_READ_TIMEOUT_SEC = 3.0
 SPEAKING_STALL_TIMEOUT_SEC = 45.0
 GOODBYE_MAX_WAIT_SEC = 10.0
+MAX_RECONNECT_ATTEMPTS = 2
 
 BASE_SYSTEM_PROMPT = (
     "你是安装在幻尔 MasterPi 机械臂小车上的智能语音助手，名字叫小幻。"
@@ -744,6 +747,7 @@ async def run_conversation_session(ctrl, api_key, stop_event, greet_text=None):
         "goodbye_deadline": 0.0,
         "force_exit": False,
         "idle_exit": False,
+        "exit_reason": None,
         "got_audio_in_turn": False,
     }
     loop = asyncio.get_event_loop()
@@ -778,7 +782,7 @@ async def run_conversation_session(ctrl, api_key, stop_event, greet_text=None):
             ),
             timeout=WS_OPEN_TIMEOUT_SEC + 5.0,
         )
-        first = json.loads(await asyncio.wait_for(ws.recv(), timeout=10.0))
+        first = json.loads(await asyncio.wait_for(ws.recv(), timeout=WS_HANDSHAKE_TIMEOUT_SEC))
         log("Connected: " + str(first.get("type")))
 
         await asyncio.wait_for(ws.send(json.dumps({
@@ -799,11 +803,11 @@ async def run_conversation_session(ctrl, api_key, stop_event, greet_text=None):
                 "tools": TOOLS,
             }
         })), timeout=WS_SEND_TIMEOUT_SEC)
-        upd = json.loads(await asyncio.wait_for(ws.recv(), timeout=10.0))
+        upd = json.loads(await asyncio.wait_for(ws.recv(), timeout=WS_HANDSHAKE_TIMEOUT_SEC))
         log("Session configured: " + str(upd.get("type")))
 
         mic_proc = await asyncio.create_subprocess_exec(
-            "parecord", "--raw", "--rate=16000", "--channels=1", "--format=s16le", "--latency-msec=80",
+            "parecord", "--raw", "--rate=16000", "--channels=1", "--format=s16le", "--latency-msec=120",
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
         )
 
@@ -813,6 +817,8 @@ async def run_conversation_session(ctrl, api_key, stop_event, greet_text=None):
                 return True
             except Exception as e:
                 log("WS send ended: {}: {}".format(type(e).__name__, e))
+                if state["exit_reason"] is None:
+                    state["exit_reason"] = "network_error"
                 state["force_exit"] = True
                 return False
 
@@ -833,7 +839,7 @@ async def run_conversation_session(ctrl, api_key, stop_event, greet_text=None):
                 await safe_send({"type": "response.create"})
 
         async def mic_task():
-            chunk_bytes = 3200
+            chunk_bytes = MIC_CHUNK_BYTES
             was_muted = True
             stalled_reads = 0
             while not stop_event.is_set() and not state["force_exit"]:
@@ -843,6 +849,8 @@ async def run_conversation_session(ctrl, api_key, stop_event, greet_text=None):
                     stalled_reads += 1
                     if stalled_reads >= 3:
                         log("Mic stream stalled -> exiting session")
+                        if state["exit_reason"] is None:
+                            state["exit_reason"] = "network_error"
                         state["force_exit"] = True
                         break
                     continue
@@ -872,176 +880,191 @@ async def run_conversation_session(ctrl, api_key, stop_event, greet_text=None):
                 if code == EMERGENCY_STOP_ID:
                     log("WonderEcho STOP (0x09) -> emergency stop & standby")
                     ctrl.emergency_stop()
+                    state["exit_reason"] = "stop"
                     state["force_exit"] = True
                     break
                 now = time.time()
                 if state["want_end"] and state["goodbye_deadline"] > 0 and now > state["goodbye_deadline"]:
                     log("Goodbye wait timeout -> forcing standby")
+                    state["exit_reason"] = "normal"
                     state["force_exit"] = True
                     break
                 if state["is_speaking"] and not state["in_tool"] and (now - state["last_activity"]) > SPEAKING_STALL_TIMEOUT_SEC:
-                    log("AI response stalled ({:.0f}s) -> returning to standby".format(SPEAKING_STALL_TIMEOUT_SEC))
+                    log("AI response stalled ({:.0f}s) -> reconnecting/standby".format(SPEAKING_STALL_TIMEOUT_SEC))
+                    state["exit_reason"] = "network_error"
                     state["force_exit"] = True
                     break
                 if not state["is_speaking"] and not state["want_end"] and (now - state["last_activity"]) > IDLE_TIMEOUT_SEC:
                     log("Idle timeout ({:.0f}s) -> returning to standby (local chime)".format(IDLE_TIMEOUT_SEC))
                     state["idle_exit"] = True
+                    state["exit_reason"] = "idle"
                     state["force_exit"] = True
                     break
 
         async def recv_task():
-            async for raw in ws:
-                if stop_event.is_set() or state["force_exit"]:
-                    break
-                ev = json.loads(raw)
-                etype = ev.get("type", "")
-
-                if etype == "input_audio_buffer.speech_started":
-                    state["last_activity"] = time.time()
-                    ctrl.set_rgb(0, 120, 255)
-                    log("User speech started")
-
-                elif etype == "input_audio_buffer.speech_stopped":
-                    state["last_activity"] = time.time()
-                    log("User speech stopped")
-
-                elif etype == "conversation.item.input_audio_transcription.completed":
-                    tr = ev.get("transcript", "").strip()
-                    if tr:
-                        log("USER: " + tr)
-                        append_history("user", tr)
-
-                elif etype == "response.created":
-                    state["is_speaking"] = True
-                    state["got_audio_in_turn"] = False
-                    state["last_activity"] = time.time()
-                    playback_done_ev.clear()
-                    ctrl.set_rgb(180, 60, 255)
-
-                elif etype in ("response.audio.delta", "response.output_audio.delta"):
-                    b64 = ev.get("delta", "")
-                    if b64:
-                        state["got_audio_in_turn"] = True
-                        state["last_activity"] = time.time()
-                        player.push(base64.b64decode(b64))
-
-                elif etype in ("response.audio_transcript.done", "response.output_audio_transcript.done"):
-                    tr = ev.get("transcript", "").strip()
-                    if tr:
-                        log("AI: " + tr)
-                        append_history("assistant", tr)
-
-                elif etype == "response.function_call_arguments.done":
-                    name = ev.get("name")
-                    call_id = ev.get("call_id")
-                    raw_args = ev.get("arguments", "{}")
-                    try:
-                        args = json.loads(raw_args) if raw_args else {}
-                    except Exception:
-                        args = {}
-                    log("TOOL_CALL: {}({})".format(name, args))
-
-                    if state["got_audio_in_turn"]:
-                        player.end_utterance()
-                        try:
-                            await asyncio.wait_for(playback_done_ev.wait(), timeout=15.0)
-                        except asyncio.TimeoutError:
-                            log("Playback wait timeout before tool call")
-                        state["got_audio_in_turn"] = False
-
-                    state["is_speaking"] = True
-                    state["in_tool"] = True
-                    try:
-                        if name == "look_camera":
-                            result = await loop.run_in_executor(None, look_camera_real, ctrl, api_key, args.get("question", ""))
-                        elif name == "move_chassis":
-                            result = await loop.run_in_executor(
-                                None, run_chassis_tool, ctrl,
-                                args.get("action", "stop"),
-                                args.get("distance_cm", 40),
-                                args.get("angle_deg", 90),
-                            )
-                        elif name == "control_arm":
-                            result = await loop.run_in_executor(
-                                None, run_arm_tool, ctrl,
-                                args.get("action", "rest"),
-                                args.get("count", None),
-                                args.get("speed", "normal"),
-                            )
-                        elif name == "move_arm_servos":
-                            result = await loop.run_in_executor(
-                                None, run_free_servos_tool, ctrl,
-                                args.get("mode", "pose"),
-                                args.get("targets", None),
-                                args.get("servo_id", None),
-                                args.get("pos_a", 20),
-                                args.get("pos_b", 85),
-                                args.get("repeat", 3),
-                                args.get("duration_ms", 400),
-                                args.get("return_rest", True),
-                            )
-                        elif name == "remember_fact":
-                            result = add_memory_fact(args.get("fact", ""))
-                        elif name == "forget_fact":
-                            result = remove_memory_fact(args.get("keyword", ""))
-                        elif name == "get_robot_status":
-                            result = await loop.run_in_executor(None, get_robot_status, ctrl)
-                        elif name == "get_current_time":
-                            result = get_current_time()
-                        elif name == "set_led_color":
-                            cmap = {
-                                "red": (255, 0, 0), "green": (0, 255, 0), "blue": (0, 0, 255),
-                                "yellow": (255, 200, 0), "purple": (180, 0, 255),
-                                "cyan": (0, 220, 255), "white": (220, 220, 220), "off": (0, 0, 0),
-                            }
-                            rgb = cmap.get(args.get("color", "off"), (0, 0, 0))
-                            await loop.run_in_executor(None, ctrl.set_rgb, *rgb)
-                            result = {"ok": True, "color": args.get("color")}
-                        elif name == "end_conversation":
-                            state["want_end"] = True
-                            state["goodbye_deadline"] = time.time() + GOODBYE_MAX_WAIT_SEC
-                            result = {"ok": True, "status": "ending_after_goodbye"}
-                        else:
-                            result = {"ok": False, "error": "unknown tool " + str(name)}
-                    finally:
-                        state["in_tool"] = False
-                        state["last_activity"] = time.time()
-
-                    log("TOOL_RESULT: " + str(result))
-                    ok_out = await safe_send({
-                        "type": "conversation.item.create",
-                        "item": {
-                            "type": "function_call_output",
-                            "call_id": call_id,
-                            "output": json.dumps(result, ensure_ascii=False),
-                        }
-                    })
-                    if ok_out:
-                        await safe_send({"type": "response.create"})
-                    else:
+            try:
+                async for raw in ws:
+                    if stop_event.is_set() or state["force_exit"]:
                         break
+                    ev = json.loads(raw)
+                    etype = ev.get("type", "")
 
-                elif etype == "response.done":
-                    state["last_activity"] = time.time()
-                    if state["got_audio_in_turn"]:
-                        player.end_utterance()
-                        if state["want_end"]:
+                    if etype == "input_audio_buffer.speech_started":
+                        state["last_activity"] = time.time()
+                        ctrl.set_rgb(0, 120, 255)
+                        log("User speech started")
+
+                    elif etype == "input_audio_buffer.speech_stopped":
+                        state["last_activity"] = time.time()
+                        log("User speech stopped")
+
+                    elif etype == "conversation.item.input_audio_transcription.completed":
+                        tr = ev.get("transcript", "").strip()
+                        if tr:
+                            log("USER: " + tr)
+                            append_history("user", tr)
+
+                    elif etype == "response.created":
+                        state["is_speaking"] = True
+                        state["got_audio_in_turn"] = False
+                        state["last_activity"] = time.time()
+                        playback_done_ev.clear()
+                        ctrl.set_rgb(180, 60, 255)
+
+                    elif etype in ("response.audio.delta", "response.output_audio.delta"):
+                        b64 = ev.get("delta", "")
+                        if b64:
+                            state["got_audio_in_turn"] = True
+                            state["last_activity"] = time.time()
+                            player.push(base64.b64decode(b64))
+
+                    elif etype in ("response.audio_transcript.done", "response.output_audio_transcript.done"):
+                        tr = ev.get("transcript", "").strip()
+                        if tr:
+                            log("AI: " + tr)
+                            append_history("assistant", tr)
+
+                    elif etype == "response.function_call_arguments.done":
+                        name = ev.get("name")
+                        call_id = ev.get("call_id")
+                        raw_args = ev.get("arguments", "{}")
+                        try:
+                            args = json.loads(raw_args) if raw_args else {}
+                        except Exception:
+                            args = {}
+                        log("TOOL_CALL: {}({})".format(name, args))
+
+                        if state["got_audio_in_turn"]:
+                            player.end_utterance()
                             try:
-                                await asyncio.wait_for(playback_done_ev.wait(), timeout=GOODBYE_MAX_WAIT_SEC)
+                                await asyncio.wait_for(playback_done_ev.wait(), timeout=15.0)
                             except asyncio.TimeoutError:
-                                pass
-                            break
-                    else:
-                        if not state["want_end"]:
-                            outputs = ev.get("response", {}).get("output", [])
-                            has_fc = any(o.get("type") == "function_call" for o in outputs)
-                            if not has_fc:
-                                on_utterance_done()
+                                log("Playback wait timeout before tool call")
+                            state["got_audio_in_turn"] = False
+
+                        state["is_speaking"] = True
+                        state["in_tool"] = True
+                        try:
+                            if name == "look_camera":
+                                result = await loop.run_in_executor(None, look_camera_real, ctrl, api_key, args.get("question", ""))
+                            elif name == "move_chassis":
+                                result = await loop.run_in_executor(
+                                    None, run_chassis_tool, ctrl,
+                                    args.get("action", "stop"),
+                                    args.get("distance_cm", 40),
+                                    args.get("angle_deg", 90),
+                                )
+                            elif name == "control_arm":
+                                result = await loop.run_in_executor(
+                                    None, run_arm_tool, ctrl,
+                                    args.get("action", "rest"),
+                                    args.get("count", None),
+                                    args.get("speed", "normal"),
+                                )
+                            elif name == "move_arm_servos":
+                                result = await loop.run_in_executor(
+                                    None, run_free_servos_tool, ctrl,
+                                    args.get("mode", "pose"),
+                                    args.get("targets", None),
+                                    args.get("servo_id", None),
+                                    args.get("pos_a", 20),
+                                    args.get("pos_b", 85),
+                                    args.get("repeat", 3),
+                                    args.get("duration_ms", 400),
+                                    args.get("return_rest", True),
+                                )
+                            elif name == "remember_fact":
+                                result = add_memory_fact(args.get("fact", ""))
+                            elif name == "forget_fact":
+                                result = remove_memory_fact(args.get("keyword", ""))
+                            elif name == "get_robot_status":
+                                result = await loop.run_in_executor(None, get_robot_status, ctrl)
+                            elif name == "get_current_time":
+                                result = get_current_time()
+                            elif name == "set_led_color":
+                                cmap = {
+                                    "red": (255, 0, 0), "green": (0, 255, 0), "blue": (0, 0, 255),
+                                    "yellow": (255, 200, 0), "purple": (180, 0, 255),
+                                    "cyan": (0, 220, 255), "white": (220, 220, 220), "off": (0, 0, 0),
+                                }
+                                rgb = cmap.get(args.get("color", "off"), (0, 0, 0))
+                                await loop.run_in_executor(None, ctrl.set_rgb, *rgb)
+                                result = {"ok": True, "color": args.get("color")}
+                            elif name == "end_conversation":
+                                state["want_end"] = True
+                                state["goodbye_deadline"] = time.time() + GOODBYE_MAX_WAIT_SEC
+                                result = {"ok": True, "status": "ending_after_goodbye"}
+                            else:
+                                result = {"ok": False, "error": "unknown tool " + str(name)}
+                        finally:
+                            state["in_tool"] = False
+                            state["last_activity"] = time.time()
+
+                        log("TOOL_RESULT: " + str(result))
+                        ok_out = await safe_send({
+                            "type": "conversation.item.create",
+                            "item": {
+                                "type": "function_call_output",
+                                "call_id": call_id,
+                                "output": json.dumps(result, ensure_ascii=False),
+                            }
+                        })
+                        if ok_out:
+                            await safe_send({"type": "response.create"})
                         else:
                             break
 
-                elif etype == "error":
-                    log("API_ERROR: " + json.dumps(ev, ensure_ascii=False))
+                    elif etype == "response.done":
+                        state["last_activity"] = time.time()
+                        if state["got_audio_in_turn"]:
+                            player.end_utterance()
+                            if state["want_end"]:
+                                try:
+                                    await asyncio.wait_for(playback_done_ev.wait(), timeout=GOODBYE_MAX_WAIT_SEC)
+                                except asyncio.TimeoutError:
+                                    pass
+                                state["exit_reason"] = "normal"
+                                break
+                        else:
+                            if not state["want_end"]:
+                                outputs = ev.get("response", {}).get("output", [])
+                                has_fc = any(o.get("type") == "function_call" for o in outputs)
+                                if not has_fc:
+                                    on_utterance_done()
+                            else:
+                                state["exit_reason"] = "normal"
+                                break
+
+                    elif etype == "error":
+                        log("API_ERROR: " + json.dumps(ev, ensure_ascii=False))
+                else:
+                    if not stop_event.is_set() and not state["want_end"] and not state["force_exit"] and state["exit_reason"] is None:
+                        log("WS stream closed by server")
+                        state["exit_reason"] = "network_error"
+            except Exception as e:
+                log("WS recv ended: {}: {}".format(type(e).__name__, e))
+                if state["exit_reason"] is None and not state["want_end"]:
+                    state["exit_reason"] = "network_error"
 
         tasks = [
             asyncio.ensure_future(mic_task()),
@@ -1058,6 +1081,8 @@ async def run_conversation_session(ctrl, api_key, stop_event, greet_text=None):
 
     except Exception as e:
         log("Session error: {}: {}".format(type(e).__name__, e))
+        if state["exit_reason"] is None:
+            state["exit_reason"] = "network_error"
     finally:
         await _force_close_ws(ws)
         player.stop()
@@ -1080,7 +1105,56 @@ async def run_conversation_session(ctrl, api_key, stop_event, greet_text=None):
                 )
             except Exception:
                 pass
-        log("Session closed; back to dual-mode standby.")
+        reason = state["exit_reason"] or ("stop" if stop_event.is_set() else ("normal" if state["want_end"] else "network_error"))
+        log("Session closed (reason={}).".format(reason))
+    return reason
+
+
+async def run_conversation_with_reconnect(ctrl, api_key, stop_event, greet_text=None):
+    loop = asyncio.get_event_loop()
+    for attempt in range(1 + MAX_RECONNECT_ATTEMPTS):
+        cur_greet = (
+            greet_text if attempt == 0
+            else "网络刚才短暂波动，你已经自动重新连上了。用一句非常简短的话告诉主人你回来了，请继续说。"
+        )
+        reason = await run_conversation_session(ctrl, api_key, stop_event, greet_text=cur_greet)
+        if reason in ("normal", "idle", "stop") or stop_event.is_set():
+            log("Back to dual-mode standby (reason={}).".format(reason))
+            return reason
+
+        if attempt < MAX_RECONNECT_ATTEMPTS:
+            log("Network drop -> auto-reconnecting ({}/{}) ...".format(attempt + 1, MAX_RECONNECT_ATTEMPTS))
+            ctrl.set_rgb(255, 120, 0)
+            try:
+                await asyncio.wait_for(
+                    loop.run_in_executor(None, play_local_chime, [(520, 0.08), (0, 0.04), (720, 0.08)]),
+                    timeout=3.0,
+                )
+            except Exception:
+                pass
+            # Brief backoff while honoring emergency STOP
+            for _ in range(5):
+                if stop_event.is_set() or read_wonderecho() == EMERGENCY_STOP_ID:
+                    ctrl.emergency_stop()
+                    ctrl.set_rgb(0, 20, 40)
+                    log("Reconnect cancelled by STOP -> standby.")
+                    return "stop"
+                await asyncio.sleep(0.2)
+        else:
+            log("Reconnect failed after {} attempts -> network offline alert & standby.".format(MAX_RECONNECT_ATTEMPTS))
+            try:
+                await asyncio.wait_for(
+                    loop.run_in_executor(
+                        None, play_local_chime,
+                        [(520, 0.10), (0, 0.04), (400, 0.10), (0, 0.04), (300, 0.18)],
+                    ),
+                    timeout=4.0,
+                )
+            except Exception:
+                pass
+            ctrl.flash_rgb(255, 80, 0, times=3)
+            ctrl.set_rgb(0, 20, 40)
+            return "network_error"
 
 
 async def main():
@@ -1101,15 +1175,15 @@ async def main():
 
     if args.direct:
         api_key = load_api_key()
-        log("READY_DIRECT_V5.1 starting online conversation immediately")
-        await run_conversation_session(
+        log("READY_DIRECT_V5.2 starting online conversation immediately")
+        await run_conversation_with_reconnect(
             ctrl, api_key, stop_event,
             greet_text="用一句简短活泼的话跟主人打个招呼。"
         )
         ctrl.set_rgb(0, 0, 0)
         return
 
-    log("READY_DUALMODE_V5.1 standby (0x1A/0xB2 -> Bailian AI | 96 cmds -> 100% offline | 0x09 -> STOP | idle={:.0f}s)".format(IDLE_TIMEOUT_SEC))
+    log("READY_DUALMODE_V5.2 standby (0x1A/0xB2 -> Bailian AI | 96 cmds -> 100% offline | 0x09 -> STOP | idle={:.0f}s)".format(IDLE_TIMEOUT_SEC))
     ctrl.set_rgb(0, 20, 40)
 
     while not stop_event.is_set():
@@ -1123,7 +1197,7 @@ async def main():
                 try:
                     api_key = load_api_key()
                     await asyncio.sleep(0.5)
-                    await run_conversation_session(
+                    await run_conversation_with_reconnect(
                         ctrl, api_key, stop_event,
                         greet_text="主人刚刚唤醒了你，用一句简短亲切的话回应他。"
                     )

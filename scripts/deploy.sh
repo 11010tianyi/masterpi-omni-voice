@@ -18,7 +18,10 @@ COPYFILE_DISABLE=1 tar -C "${ROOT_DIR}" -czf - \
   docs/USER_MANUAL.md \
 | ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=3 "${HOST}" "
 sudo /sbin/iwconfig wlan0 power off 2>/dev/null || true
-mkdir -p '${REMOTE_DIR}/photos' /tmp/mp_stage
+mkdir -p '${REMOTE_DIR}/photos' '${REMOTE_DIR}/.prev_backup' /tmp/mp_stage
+for f in offline_commands.py assistant.py run_service.sh USER_MANUAL.md; do
+  [ -f '${REMOTE_DIR}/'\"\$f\" ] && cp -p '${REMOTE_DIR}/'\"\$f\" '${REMOTE_DIR}/.prev_backup/'\"\$f\" || true
+done
 tar -xzf - -C /tmp/mp_stage
 cp /tmp/mp_stage/src/offline_commands.py '${REMOTE_DIR}/offline_commands.py'
 cp /tmp/mp_stage/src/assistant.py '${REMOTE_DIR}/assistant.py'
