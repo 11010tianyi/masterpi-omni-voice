@@ -1,7 +1,7 @@
 #!/usr/bin/python3
 # -*- coding: utf-8 -*-
 """
-MasterPi Dual-Mode Offline + Online AI Assistant (v5.2 / Manual v1.3.2)
+MasterPi Dual-Mode Offline + Online AI Assistant + Omni-Console Web UI (v6.0 / Manual v1.4)
 Dual-Mode Routing on WonderEcho I2C 0x34 (reg 0x64):
   - 0x09 (停止 / 停下): Global highest-priority emergency stop (halts wheels, offline actions,
     MasterPi builtin visual modes, and exits active AI conversation).
@@ -9,14 +9,19 @@ Dual-Mode Routing on WonderEcho I2C 0x34 (reg 0x64):
     continuous conversation (with 2-layer persistent memory, real vision, free arm, and chassis tools).
   - All other 96 command IDs: Execute 100% locally offline via `offline_commands.py` (0 API cost,
     works without internet, cancellable anytime via 0x09).
+Web Console:
+  - HTTP  :8090 (instant LAN dashboard: live MJPEG video + text chat + Pi mic trigger + hardware/offline simulator + logs)
+  - HTTPS :8443 (self-signed TLS, additionally unlocks browser microphone voice input)
 """
 import argparse
 import asyncio
 import base64
+import io
 import json
 import math
 import os
 import queue
+import re
 import signal
 import struct
 import subprocess
@@ -24,6 +29,7 @@ import sys
 import threading
 import time
 import urllib.request
+import wave
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from offline_commands import (
@@ -46,8 +52,11 @@ ENV_PATH = "/home/pi/.masterpi_voice.env"
 MEMORY_PATH = "/home/pi/masterpi_voice/memory.json"
 REALTIME_MODEL = "qwen3.8-omni-flash-realtime"
 VISION_MODEL = "qwen3.5-omni-flash"
+CHAT_MODEL = "qwen-plus"
 VISION_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
 VOICE = "Tina"
+WEB_HTTP_PORT = int(os.environ.get("MASTERPI_WEB_PORT", "8090"))
+WEB_HTTPS_PORT = int(os.environ.get("MASTERPI_WEB_HTTPS_PORT", "8443"))
 
 IDLE_TIMEOUT_SEC = float(os.environ.get("MASTERPI_IDLE_TIMEOUT_SEC", "90.0"))
 ECHO_COOLDOWN_SEC = 0.30
@@ -202,6 +211,47 @@ TOOLS = [
 LOG_FILE = "/tmp/masterpi_voice.log"
 
 
+class EventHub:
+    """Thread-safe event bus broadcasting live chat, tools, and logs to SSE web clients."""
+    def __init__(self, maxlen=160):
+        self._lock = threading.Lock()
+        self._history = []
+        self._maxlen = maxlen
+        self._subs = []
+
+    def publish(self, kind, payload):
+        ev = {"kind": kind, "ts": time.strftime("%H:%M:%S")}
+        ev.update(payload or {})
+        with self._lock:
+            self._history.append(ev)
+            if len(self._history) > self._maxlen:
+                self._history = self._history[-self._maxlen:]
+            subs = list(self._subs)
+        for q in subs:
+            try:
+                q.put_nowait(ev)
+            except Exception:
+                pass
+
+    def snapshot(self):
+        with self._lock:
+            return list(self._history)
+
+    def subscribe(self):
+        q = queue.Queue(maxsize=200)
+        with self._lock:
+            self._subs.append(q)
+        return q
+
+    def unsubscribe(self, q):
+        with self._lock:
+            if q in self._subs:
+                self._subs.remove(q)
+
+
+EVENT_HUB = EventHub()
+
+
 def log(msg):
     ts = time.strftime("%H:%M:%S")
     line = "[{}] {}".format(ts, msg)
@@ -211,6 +261,7 @@ def log(msg):
             f.write(line + "\n")
     except Exception:
         pass
+    EVENT_HUB.publish("log", {"msg": line})
 
 
 # ==================== Persistent 2-Layer Memory ====================
@@ -731,9 +782,11 @@ async def _force_close_ws(ws):
         pass
 
 
-async def run_conversation_session(ctrl, api_key, stop_event, greet_text=None):
+async def run_conversation_session(ctrl, api_key, stop_event, greet_text=None, bridge=None):
     ctrl.emergency_stop()  # Stop any running offline action/visual mode first
     ctrl.cancel_event.clear()
+    if bridge is not None:
+        bridge.mode = "online_realtime"
 
     url = "wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=" + REALTIME_MODEL
     headers = {"Authorization": "Bearer " + api_key}
@@ -844,7 +897,12 @@ async def run_conversation_session(ctrl, api_key, stop_event, greet_text=None):
             stalled_reads = 0
             while not stop_event.is_set() and not state["force_exit"]:
                 try:
-                    data = await asyncio.wait_for(mic_proc.stdout.read(chunk_bytes), timeout=MIC_READ_TIMEOUT_SEC)
+                    # readexactly ensures true 200ms (5 frames/s) instead of 72 tiny 448B frames/s
+                    data = await asyncio.wait_for(mic_proc.stdout.readexactly(chunk_bytes), timeout=MIC_READ_TIMEOUT_SEC)
+                except asyncio.IncompleteReadError as e:
+                    data = e.partial
+                    if not data:
+                        break
                 except asyncio.TimeoutError:
                     stalled_reads += 1
                     if stalled_reads >= 3:
@@ -877,8 +935,10 @@ async def run_conversation_session(ctrl, api_key, stop_event, greet_text=None):
             while not stop_event.is_set() and not state["force_exit"]:
                 await asyncio.sleep(0.4)
                 code = read_wonderecho()
-                if code == EMERGENCY_STOP_ID:
-                    log("WonderEcho STOP (0x09) -> emergency stop & standby")
+                if code == EMERGENCY_STOP_ID or (bridge is not None and bridge.web_stop_flag.is_set()):
+                    if bridge is not None:
+                        bridge.web_stop_flag.clear()
+                    log("STOP requested (0x09 / Web) -> emergency stop & standby")
                     ctrl.emergency_stop()
                     state["exit_reason"] = "stop"
                     state["force_exit"] = True
@@ -923,6 +983,7 @@ async def run_conversation_session(ctrl, api_key, stop_event, greet_text=None):
                         if tr:
                             log("USER: " + tr)
                             append_history("user", tr)
+                            EVENT_HUB.publish("user", {"text": tr, "source": "小车实时麦"})
 
                     elif etype == "response.created":
                         state["is_speaking"] = True
@@ -943,6 +1004,7 @@ async def run_conversation_session(ctrl, api_key, stop_event, greet_text=None):
                         if tr:
                             log("AI: " + tr)
                             append_history("assistant", tr)
+                            EVENT_HUB.publish("ai", {"text": tr})
 
                     elif etype == "response.function_call_arguments.done":
                         name = ev.get("name")
@@ -953,6 +1015,7 @@ async def run_conversation_session(ctrl, api_key, stop_event, greet_text=None):
                         except Exception:
                             args = {}
                         log("TOOL_CALL: {}({})".format(name, args))
+                        EVENT_HUB.publish("tool_call", {"name": name, "args": args})
 
                         if state["got_audio_in_turn"]:
                             player.end_utterance()
@@ -1021,6 +1084,7 @@ async def run_conversation_session(ctrl, api_key, stop_event, greet_text=None):
                             state["last_activity"] = time.time()
 
                         log("TOOL_RESULT: " + str(result))
+                        EVENT_HUB.publish("tool_result", {"name": name, "result": result})
                         ok_out = await safe_send({
                             "type": "conversation.item.create",
                             "item": {
@@ -1106,18 +1170,20 @@ async def run_conversation_session(ctrl, api_key, stop_event, greet_text=None):
             except Exception:
                 pass
         reason = state["exit_reason"] or ("stop" if stop_event.is_set() else ("normal" if state["want_end"] else "network_error"))
+        if bridge is not None:
+            bridge.mode = "standby"
         log("Session closed (reason={}).".format(reason))
     return reason
 
 
-async def run_conversation_with_reconnect(ctrl, api_key, stop_event, greet_text=None):
+async def run_conversation_with_reconnect(ctrl, api_key, stop_event, greet_text=None, bridge=None):
     loop = asyncio.get_event_loop()
     for attempt in range(1 + MAX_RECONNECT_ATTEMPTS):
         cur_greet = (
             greet_text if attempt == 0
             else "网络刚才短暂波动，你已经自动重新连上了。用一句非常简短的话告诉主人你回来了，请继续说。"
         )
-        reason = await run_conversation_session(ctrl, api_key, stop_event, greet_text=cur_greet)
+        reason = await run_conversation_session(ctrl, api_key, stop_event, greet_text=cur_greet, bridge=bridge)
         if reason in ("normal", "idle", "stop") or stop_event.is_set():
             log("Back to dual-mode standby (reason={}).".format(reason))
             return reason
@@ -1134,7 +1200,9 @@ async def run_conversation_with_reconnect(ctrl, api_key, stop_event, greet_text=
                 pass
             # Brief backoff while honoring emergency STOP
             for _ in range(5):
-                if stop_event.is_set() or read_wonderecho() == EMERGENCY_STOP_ID:
+                if stop_event.is_set() or read_wonderecho() == EMERGENCY_STOP_ID or (bridge is not None and bridge.web_stop_flag.is_set()):
+                    if bridge is not None:
+                        bridge.web_stop_flag.clear()
                     ctrl.emergency_stop()
                     ctrl.set_rgb(0, 20, 40)
                     log("Reconnect cancelled by STOP -> standby.")
@@ -1157,9 +1225,354 @@ async def run_conversation_with_reconnect(ctrl, api_key, stop_event, greet_text=
             return "network_error"
 
 
+# ==================== Web Console Chat / Audio / Bridge ====================
+
+CHAT_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": t["name"],
+            "description": t["description"],
+            "parameters": t["parameters"],
+        },
+    }
+    for t in TOOLS if t.get("name") != "end_conversation"
+]
+
+
+def execute_tool_sync(ctrl, api_key, name, args):
+    args = args or {}
+    if name == "look_camera":
+        return look_camera_real(ctrl, api_key, args.get("question", ""))
+    elif name == "move_chassis":
+        return run_chassis_tool(
+            ctrl,
+            args.get("action", "stop"),
+            args.get("distance_cm", 40),
+            args.get("angle_deg", 90),
+        )
+    elif name == "control_arm":
+        return run_arm_tool(
+            ctrl,
+            args.get("action", "rest"),
+            args.get("count", None),
+            args.get("speed", "normal"),
+        )
+    elif name == "move_arm_servos":
+        return run_free_servos_tool(
+            ctrl,
+            args.get("mode", "pose"),
+            args.get("targets", None),
+            args.get("servo_id", None),
+            args.get("pos_a", 20),
+            args.get("pos_b", 85),
+            args.get("repeat", 3),
+            args.get("duration_ms", 400),
+            args.get("return_rest", True),
+        )
+    elif name == "remember_fact":
+        return add_memory_fact(args.get("fact", ""))
+    elif name == "forget_fact":
+        return remove_memory_fact(args.get("keyword", ""))
+    elif name == "get_robot_status":
+        return get_robot_status(ctrl)
+    elif name == "get_current_time":
+        return get_current_time()
+    elif name == "set_led_color":
+        cmap = {
+            "red": (255, 0, 0), "green": (0, 255, 0), "blue": (0, 0, 255),
+            "yellow": (255, 200, 0), "purple": (180, 0, 255),
+            "cyan": (0, 220, 255), "white": (220, 220, 220), "off": (0, 0, 0),
+        }
+        rgb = cmap.get(args.get("color", "off"), (0, 0, 0))
+        ctrl.set_rgb(*rgb)
+        return {"ok": True, "color": args.get("color")}
+    return {"ok": False, "error": "unknown tool " + str(name)}
+
+
+def transcribe_audio_wav(api_key, wav_b64):
+    payload = {
+        "model": VISION_MODEL,
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "input_audio", "input_audio": {"data": "data:audio/wav;base64," + wav_b64, "format": "wav"}},
+                {"type": "text", "text": "请准确将这段语音转写为纯中文文本，不要添加任何解释或前缀；如果完全没有人声或听不清，只回复空内容。"},
+            ],
+        }],
+    }
+    req = urllib.request.Request(
+        VISION_URL,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Authorization": "Bearer " + api_key, "Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=15.0) as r:
+        res = json.loads(r.read().decode("utf-8"))
+    return (res["choices"][0]["message"].get("content") or "").strip()
+
+
+def synthesize_speech_pcm(api_key, text):
+    """Synthesize speech using qwen3.5-omni-flash streaming audio output (24kHz mono S16LE)."""
+    payload = {
+        "model": VISION_MODEL,
+        "messages": [{"role": "user", "content": "请自然清晰地原样朗读以下内容，不要增删任何字：" + text[:240]}],
+        "modalities": ["text", "audio"],
+        "audio": {"voice": VOICE, "format": "wav"},
+        "stream": True,
+    }
+    req = urllib.request.Request(
+        VISION_URL,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Authorization": "Bearer " + api_key, "Content-Type": "application/json"},
+    )
+    pcm = bytearray()
+    with urllib.request.urlopen(req, timeout=18.0) as r:
+        for raw in r:
+            s = raw.decode("utf-8", "ignore").strip()
+            if not s.startswith("data:") or s == "data: [DONE]":
+                continue
+            try:
+                j = json.loads(s[5:].strip())
+            except Exception:
+                continue
+            ch = j.get("choices") or []
+            if not ch:
+                continue
+            aud = (ch[0].get("delta") or {}).get("audio") or {}
+            b64 = aud.get("data")
+            if b64:
+                pcm.extend(base64.b64decode(b64))
+    return bytes(pcm)
+
+
+def pcm24k_to_wav_b64(pcm_bytes):
+    if not pcm_bytes:
+        return None
+    if pcm_bytes[:4] == b"RIFF":
+        return base64.b64encode(pcm_bytes).decode("ascii")
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(24000)
+        w.writeframes(pcm_bytes)
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def play_pcm_on_robot(pcm_bytes):
+    if not pcm_bytes:
+        return
+    raw_pcm = pcm_bytes[44:] if pcm_bytes[:4] == b"RIFF" and len(pcm_bytes) > 44 else pcm_bytes
+    try:
+        subprocess.run(
+            ["paplay", "--raw", "--rate=24000", "--channels=1", "--format=s16le", "--latency-msec=120"],
+            input=raw_pcm,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=25.0,
+        )
+    except Exception as e:
+        log("Web TTS paplay error: " + str(e))
+
+
+def read_wifi_info():
+    info = {"ssid": None, "freq": None, "bit_rate": None, "signal_dbm": None}
+    try:
+        out = subprocess.check_output(["/sbin/iwconfig", "wlan0"], text=True, stderr=subprocess.DEVNULL, timeout=2)
+        m = re.search(r'ESSID:"([^"]+)"', out)
+        if m:
+            info["ssid"] = m.group(1)
+        m = re.search(r"Frequency:([0-9.]+\s*GHz)", out)
+        if m:
+            info["freq"] = m.group(1)
+        m = re.search(r"Bit Rate=([0-9.]+\s*\S+)", out)
+        if m:
+            info["bit_rate"] = m.group(1)
+        m = re.search(r"Signal level=(-?\d+)\s*dBm", out)
+        if m:
+            info["signal_dbm"] = int(m.group(1))
+    except Exception:
+        pass
+    return info
+
+
+class RuntimeBridge:
+    def __init__(self, ctrl, loop):
+        self.ctrl = ctrl
+        self.loop = loop
+        self.event_hub = EVENT_HUB
+        self.mode = "standby"
+        self.started_at = time.time()
+        self.chat_lock = threading.Lock()
+        self.web_start_realtime_flag = threading.Event()
+        self.web_stop_flag = threading.Event()
+
+    def log(self, msg):
+        log(msg)
+
+    def request_realtime_start(self):
+        if self.mode == "online_realtime":
+            return False, "小车已经在实时连续语音对话中"
+        self.web_stop_flag.clear()
+        self.web_start_realtime_flag.set()
+        log("WEB_TRIGGER -> starting Pi Waveshare realtime voice session")
+        return True, "已触发唤醒小车连续语音，等绿灯亮起直接对着小车说话即可"
+
+    def request_stop_all(self):
+        self.web_start_realtime_flag.clear()
+        self.web_stop_flag.set()
+        self.ctrl.emergency_stop()
+        log("WEB_EMERGENCY_STOP completed")
+
+    def get_full_status(self):
+        st = get_robot_status(self.ctrl)
+        st["mode"] = self.mode
+        st["uptime_sec"] = int(time.time() - self.started_at)
+        st["wifi"] = read_wifi_info()
+        st["speaker_vol"] = int(self.ctrl.state.get("speaker_vol", 80))
+        return st
+
+    def get_memory(self):
+        return load_memory()
+
+    def add_fact(self, fact):
+        res = add_memory_fact(fact)
+        log("WEB_MEMORY_ADD: " + str(res))
+        return res
+
+    def remove_fact(self, keyword):
+        res = remove_memory_fact(keyword)
+        log("WEB_MEMORY_DEL: " + str(res))
+        return res
+
+    def get_recent_logs(self, limit=120):
+        if not os.path.exists(LOG_FILE):
+            return []
+        try:
+            with open(LOG_FILE, "r", encoding="utf-8", errors="ignore") as f:
+                return [l.rstrip("\n") for l in f.readlines()[-limit:]]
+        except Exception:
+            return []
+
+    def run_chassis(self, action, dist=40, angle=90):
+        res = run_chassis_tool(self.ctrl, action, dist, angle)
+        log("WEB_CHASSIS: {} -> {}".format(action, res))
+        return res
+
+    def run_arm_action(self, action, count=None, speed="normal"):
+        res = run_arm_tool(self.ctrl, action, count, speed)
+        log("WEB_ARM_ACTION: {} -> {}".format(action, res))
+        return res
+
+    def run_arm_servos(self, mode="pose", targets=None, duration_ms=350):
+        res = run_free_servos_tool(self.ctrl, mode=mode, targets=targets, duration_ms=duration_ms)
+        return res
+
+    def _call_chat_completions(self, api_key, messages):
+        payload = {
+            "model": CHAT_MODEL,
+            "messages": messages,
+            "tools": CHAT_TOOLS,
+            "tool_choice": "auto",
+        }
+        req = urllib.request.Request(
+            VISION_URL,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Authorization": "Bearer " + api_key, "Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=20.0) as r:
+            return json.loads(r.read().decode("utf-8"))
+
+    def chat_text(self, text, speak_robot=True, speak_web=False, source="网页打字"):
+        with self.chat_lock:
+            prev_mode = self.mode
+            if self.mode == "standby":
+                self.mode = "web_thinking"
+            try:
+                api_key = load_api_key()
+                log("WEB_USER ({}): {}".format(source, text))
+                append_history("user", text)
+                EVENT_HUB.publish("user", {"text": text, "source": source})
+
+                messages = [
+                    {"role": "system", "content": build_system_prompt(self.ctrl)},
+                    {"role": "user", "content": text},
+                ]
+                reply_text = ""
+                tool_trace = []
+
+                for _ in range(4):
+                    resp = self._call_chat_completions(api_key, messages)
+                    msg = resp["choices"][0]["message"]
+                    tcalls = msg.get("tool_calls") or []
+                    if not tcalls:
+                        reply_text = (msg.get("content") or "").strip()
+                        break
+                    messages.append(msg)
+                    for tc in tcalls:
+                        fn = tc.get("function") or {}
+                        name = fn.get("name", "")
+                        raw_args = fn.get("arguments", "{}")
+                        try:
+                            args = json.loads(raw_args) if raw_args else {}
+                        except Exception:
+                            args = {}
+                        log("TOOL_CALL: {}({})".format(name, args))
+                        EVENT_HUB.publish("tool_call", {"name": name, "args": args})
+                        result = execute_tool_sync(self.ctrl, api_key, name, args)
+                        log("TOOL_RESULT: " + str(result))
+                        EVENT_HUB.publish("tool_result", {"name": name, "result": result})
+                        tool_trace.append({"name": name, "args": args, "result": result})
+                        messages.append({
+                            "role": "tool",
+                            "tool_call_id": tc.get("id", ""),
+                            "name": name,
+                            "content": json.dumps(result, ensure_ascii=False),
+                        })
+
+                if not reply_text:
+                    reply_text = "执行完毕啦。"
+                log("AI (Web): " + reply_text)
+                append_history("assistant", reply_text)
+                EVENT_HUB.publish("ai", {"text": reply_text})
+
+                audio_b64 = None
+                if speak_robot or speak_web:
+                    try:
+                        pcm = synthesize_speech_pcm(api_key, reply_text)
+                        if speak_web:
+                            audio_b64 = pcm24k_to_wav_b64(pcm)
+                        if speak_robot and pcm:
+                            threading.Thread(target=play_pcm_on_robot, args=(pcm,), daemon=True).start()
+                    except Exception as e:
+                        log("Web TTS failed: " + str(e))
+
+                return {"ok": True, "reply": reply_text, "tools": tool_trace, "audio_b64": audio_b64}
+            except Exception as e:
+                log("WEB_CHAT_ERROR: {}: {}".format(type(e).__name__, e))
+                return {"ok": False, "error": "{}: {}".format(type(e).__name__, e)}
+            finally:
+                if self.mode == "web_thinking":
+                    self.mode = prev_mode if prev_mode != "web_thinking" else "standby"
+
+    def chat_audio(self, wav_b64, speak_robot=True, speak_web=False):
+        try:
+            api_key = load_api_key()
+            transcript = transcribe_audio_wav(api_key, wav_b64)
+            if not transcript:
+                return {"ok": False, "error": "未听清语音内容，请靠近麦克风重试"}
+            res = self.chat_text(transcript, speak_robot=speak_robot, speak_web=speak_web, source="网页语音")
+            res["transcript"] = transcript
+            return res
+        except Exception as e:
+            log("WEB_AUDIO_ERROR: {}: {}".format(type(e).__name__, e))
+            return {"ok": False, "error": "{}: {}".format(type(e).__name__, e)}
+
+
 async def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--direct", action="store_true", help="Start online AI conversation immediately")
+    parser.add_argument("--no-web", action="store_true", help="Disable Omni-Console HTTP/HTTPS web server")
     args = parser.parse_args()
 
     ctrl = OfflineController(logger=log)
@@ -1171,22 +1584,52 @@ async def main():
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, stop_event.set)
 
+    bridge = RuntimeBridge(ctrl, loop)
+    if not args.no_web:
+        try:
+            import web_console
+            web_console.start_web_servers(bridge, http_port=WEB_HTTP_PORT, https_port=WEB_HTTPS_PORT)
+        except Exception as e:
+            log("Web console disabled due to error: " + str(e))
+
     _ = read_wonderecho()
 
     if args.direct:
         api_key = load_api_key()
-        log("READY_DIRECT_V5.2 starting online conversation immediately")
+        log("READY_DIRECT_V6.0 starting online conversation immediately")
         await run_conversation_with_reconnect(
             ctrl, api_key, stop_event,
-            greet_text="用一句简短活泼的话跟主人打个招呼。"
+            greet_text="用一句简短活泼的话跟主人打个招呼。",
+            bridge=bridge,
         )
         ctrl.set_rgb(0, 0, 0)
         return
 
-    log("READY_DUALMODE_V5.2 standby (0x1A/0xB2 -> Bailian AI | 96 cmds -> 100% offline | 0x09 -> STOP | idle={:.0f}s)".format(IDLE_TIMEOUT_SEC))
+    log("READY_DUALMODE_V6.0 standby (Web :{} / HTTPS :{} | 0x1A/0xB2 -> Bailian AI | 96 cmds -> offline | 0x09 -> STOP | idle={:.0f}s)".format(
+        WEB_HTTP_PORT, WEB_HTTPS_PORT, IDLE_TIMEOUT_SEC
+    ))
     ctrl.set_rgb(0, 20, 40)
 
     while not stop_event.is_set():
+        if bridge.web_stop_flag.is_set():
+            bridge.web_stop_flag.clear()
+            ctrl.emergency_stop()
+        if bridge.web_start_realtime_flag.is_set():
+            bridge.web_start_realtime_flag.clear()
+            try:
+                api_key = load_api_key()
+                await run_conversation_with_reconnect(
+                    ctrl, api_key, stop_event,
+                    greet_text="主人刚刚从网页控制台唤醒了你，用一句简短亲切的话回应他。",
+                    bridge=bridge,
+                )
+            except Exception as e:
+                log("Online AI unavailable: " + str(e))
+                ctrl.flash_rgb(255, 60, 0, times=3)
+            await asyncio.sleep(0.3)
+            _ = read_wonderecho()
+            continue
+
         code = read_wonderecho()
         if code != 0:
             cname = COMMAND_NAMES.get(code, "unknown")
@@ -1199,7 +1642,8 @@ async def main():
                     await asyncio.sleep(0.5)
                     await run_conversation_with_reconnect(
                         ctrl, api_key, stop_event,
-                        greet_text="主人刚刚唤醒了你，用一句简短亲切的话回应他。"
+                        greet_text="主人刚刚唤醒了你，用一句简短亲切的话回应他。",
+                        bridge=bridge,
                     )
                 except Exception as e:
                     log("Online AI unavailable: " + str(e))

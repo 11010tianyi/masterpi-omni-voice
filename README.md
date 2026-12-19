@@ -98,7 +98,9 @@ MASTERPI_HOST=pi@192.168.31.210 ./scripts/install_service.sh
 ```text
 masterpi-omni-voice/
 ├── src/
-│   ├── assistant.py           # v5.2 双模式主程序（路由 + 百炼实时语音 + 弱网自动重连加固 + 持久化记忆 + 真实视觉）
+│   ├── assistant.py           # v6.0 双模式主程序（路由 + 百炼实时语音 + 网页控制台桥接 + 持久化记忆 + 真实视觉）
+│   ├── web_console.py         # MasterPi Omni-Console 后端（HTTP :8090 / HTTPS :8443、MJPEG 视频代理、SSE 实时流）
+│   ├── web_ui.html            # 零外部依赖深色控制台前端（图传 HUD + 打字/语音测 AI + 遥控 + 100条离线口令模拟 + 日志）
 │   └── offline_commands.py    # 全部 100 条 WonderEcho 离线命令词引擎（含完整 6 幕 2 分钟独舞）
 ├── scripts/
 │   ├── deploy.sh              # 一键同步部署与重启脚本
