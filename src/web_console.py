@@ -294,6 +294,65 @@ def create_app(bridge):
     def logs():
         return jsonify({"lines": bridge.get_recent_logs(120)})
 
+    # ==================== Home Assistant (HASS) Proxy & Controls ====================
+
+    @app.route("/api/hass/summary")
+    def hass_summary():
+        return jsonify(bridge.hass.get_summary())
+
+    @app.route("/api/hass/control", methods=["POST"])
+    def hass_control():
+        body = request.get_json(silent=True) or {}
+        target = (body.get("entity_id") or body.get("target") or "").strip()
+        action = (body.get("action") or "toggle").strip()
+        value = body.get("value", None)
+        if not target:
+            return jsonify({"ok": False, "error": "entity_id or target required"}), 400
+        res = bridge.hass.control_device(target, action=action, value=value)
+        bridge.event_hub.publish("log", {"msg": "WEB_HASS_CTRL {} ({}) -> {}".format(target, action, res.get("new_state", res.get("error")))})
+        return jsonify(res)
+
+    @app.route("/api/hass/camera/<entity_id>/snapshot")
+    def hass_camera_snapshot(entity_id):
+        jpg, item, err = bridge.hass.get_camera_snapshot(entity_id)
+        if err or not jpg:
+            return jsonify({"ok": False, "error": err or "snapshot unavailable"}), 503
+        return Response(jpg, mimetype="image/jpeg")
+
+    @app.route("/api/hass/camera/<entity_id>/stream")
+    def hass_camera_stream(entity_id):
+        try:
+            upstream = bridge.hass.open_camera_stream(entity_id)
+            ctype = upstream.headers.get("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+        except Exception as e:
+            return jsonify({"ok": False, "error": str(e)}), 503
+
+        def generate():
+            try:
+                while True:
+                    chunk = upstream.read(8192)
+                    if not chunk:
+                        break
+                    yield chunk
+            except GeneratorExit:
+                pass
+            except Exception:
+                pass
+            finally:
+                try:
+                    upstream.close()
+                except Exception:
+                    pass
+
+        return Response(stream_with_context(generate()), content_type=ctype)
+
+    @app.route("/api/hass/camera/<entity_id>/analyze", methods=["POST"])
+    def hass_camera_analyze(entity_id):
+        body = request.get_json(silent=True) or {}
+        question = (body.get("question") or "").strip()
+        res = bridge.analyze_hass_camera(entity_id, question=question)
+        return jsonify(res)
+
     return app
 
 

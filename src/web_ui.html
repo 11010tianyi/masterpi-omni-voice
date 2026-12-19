@@ -336,22 +336,25 @@
   <div class="col">
     <div class="card">
       <div class="card-hd">
-        <span>📹 实时视频回传（8080 MJPEG 聚合）</span>
-        <div style="display:flex;gap:6px">
-          <button class="btn-sm" onclick="reloadVideo()">🔄 刷新画面</button>
-          <button class="btn-sm" onclick="toggleVideoPause()" id="btnVidPause">⏸️ 暂停画面</button>
+        <span>📹 实时视频聚合（小车 + HASS 摄像头）</span>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <select id="camSelect" onchange="onCameraChange()" style="background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:3px 7px;font-size:12px;max-width:190px">
+            <option value="masterpi">🤖 小车前置摄像头</option>
+          </select>
+          <button class="btn-sm" onclick="reloadVideo()">🔄 刷新</button>
+          <button class="btn-sm" onclick="toggleVideoPause()" id="btnVidPause">⏸️ 暂停</button>
         </div>
       </div>
       <div class="video-wrap">
         <img id="videoStream" src="/api/video_feed" alt="MasterPi Live Camera" />
         <div class="video-hud">
-          <span class="hud-pill" id="hudLeft">LIVE · 640×480</span>
+          <span class="hud-pill" id="hudLeft">LIVE · 小车前置</span>
           <span class="hud-pill" id="hudRight">超声波 -- cm · 电量 -- V</span>
         </div>
       </div>
       <div class="quick-bar">
         <button onclick="takeSnapshotSave()">📷 拍一张存盘</button>
-        <button class="btn-ai" onclick="quickAsk('请用摄像头看看前面有什么，客观描述给我听。')">👁️ AI 看图分析</button>
+        <button class="btn-ai" onclick="analyzeCurrentCamera()">👁️ AI 看图分析</button>
         <button id="btnLockToggle" onclick="toggleWheelLock()">🔒 锁定轮子</button>
         <button class="btn-danger" onclick="emergencyStop()">🛑 全局急停</button>
       </div>
@@ -362,7 +365,8 @@
         <div class="tabs">
           <button class="tab active" onclick="switchLeftTab('chassis', this)">🚗 底盘遥控</button>
           <button class="tab" onclick="switchLeftTab('arm', this)">🦾 机械臂直控</button>
-          <button class="tab" onclick="switchLeftTab('offline', this)">🎙️ 100条离线口令模拟</button>
+          <button class="tab" onclick="switchLeftTab('hass', this)">🏠 智能家居 (HASS)</button>
+          <button class="tab" onclick="switchLeftTab('offline', this)">🎙️ 100条离线口令</button>
         </div>
       </div>
       <div class="card-bd">
@@ -412,6 +416,19 @@
           </div>
         </div>
 
+        <!-- HASS Smart Home Tab -->
+        <div id="pane-hass" class="tab-pane">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;font-size:12px">
+            <span id="hassStatusText" style="color:var(--muted)">正在连接 Home Assistant...</span>
+            <div style="display:flex;gap:8px;align-items:center">
+              <label class="chk"><input type="checkbox" id="chkHassAvail" checked onchange="renderHassDevices()" /> 仅看在线</label>
+              <button class="btn-sm" onclick="loadHassSummary()">🔄 刷新设备</button>
+            </div>
+          </div>
+          <input class="sim-search" id="hassSearch" placeholder="搜索家居设备（如：饮水机、鱼缸、打印机、灯、空调、摄像头...）" oninput="renderHassDevices()" />
+          <div class="sim-list" id="hassList">加载中...</div>
+        </div>
+
         <!-- Offline Simulator Tab -->
         <div id="pane-offline" class="tab-pane">
           <input class="sim-search" id="simSearch" placeholder="搜索口令（如：招手、动作十七、锁轮、红灯、电量...）" oninput="renderCommands()" />
@@ -445,11 +462,11 @@
 
       <div class="prompt-chips">
         <button class="btn-sm" onclick="quickAsk('现在几点了？')">🕒 现在几点</button>
-        <button class="btn-sm" onclick="quickAsk('前面有什么？')">👁️ 前面有啥</button>
+        <button class="btn-sm" onclick="quickAsk('前面有什么？')">👁️ 小车看图</button>
+        <button class="btn-sm" onclick="quickAsk('帮我看看家里的摄像头现在拍到了什么')">🏠 看家里摄像头</button>
+        <button class="btn-sm" onclick="quickAsk('查一下家里现在有哪些在线的智能家居设备')">🔌 查在线家居</button>
         <button class="btn-sm" onclick="quickAsk('点头5下')">🙂 点头5下</button>
         <button class="btn-sm" onclick="quickAsk('查一下电量和温度')">🔋 查状态</button>
-        <button class="btn-sm" onclick="quickAsk('往前走40厘米')">🚗 前进40cm</button>
-        <button class="btn-sm" onclick="quickAsk('原地左转90度')">↺ 左转90°</button>
       </div>
 
       <div class="chat-input-bar">
@@ -488,6 +505,8 @@
 <script>
 let wheelLocked = false;
 let videoPaused = false;
+let currentCamera = 'masterpi';
+let hassData = null;
 let commandGroups = [];
 let servoTimer = null;
 let isRecording = false;
@@ -506,10 +525,11 @@ function escapeHtml(s) {
 }
 
 function switchLeftTab(name, btn) {
-  document.querySelectorAll('#pane-chassis,#pane-arm,#pane-offline').forEach(p => p.classList.remove('active'));
+  document.querySelectorAll('#pane-chassis,#pane-arm,#pane-hass,#pane-offline').forEach(p => p.classList.remove('active'));
   document.getElementById('pane-' + name).classList.add('active');
   btn.parentElement.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
   btn.classList.add('active');
+  if (name === 'hass') loadHassSummary();
 }
 
 function switchRightTab(name, btn) {
@@ -520,21 +540,131 @@ function switchRightTab(name, btn) {
   if (name === 'memory') loadMemory();
 }
 
+function onCameraChange() {
+  currentCamera = document.getElementById('camSelect').value || 'masterpi';
+  reloadVideo();
+}
+
 function reloadVideo() {
   const img = document.getElementById('videoStream');
-  img.src = '/api/video_feed?t=' + Date.now();
+  const sel = document.getElementById('camSelect');
+  const label = sel.options[sel.selectedIndex] ? sel.options[sel.selectedIndex].text : '小车前置';
+  if (currentCamera === 'masterpi') {
+    img.src = '/api/video_feed?t=' + Date.now();
+    document.getElementById('hudLeft').textContent = 'LIVE · 小车前置 (8080)';
+  } else {
+    img.src = '/api/hass/camera/' + encodeURIComponent(currentCamera) + '/stream?t=' + Date.now();
+    document.getElementById('hudLeft').textContent = 'HASS · ' + label;
+  }
   videoPaused = false;
-  document.getElementById('btnVidPause').textContent = '⏸️ 暂停画面';
+  document.getElementById('btnVidPause').textContent = '⏸️ 暂停';
 }
 
 function toggleVideoPause() {
   const img = document.getElementById('videoStream');
   videoPaused = !videoPaused;
   if (videoPaused) {
-    img.src = '/api/snapshot?t=' + Date.now();
-    document.getElementById('btnVidPause').textContent = '▶️ 恢复实时流';
+    if (currentCamera === 'masterpi') img.src = '/api/snapshot?t=' + Date.now();
+    else img.src = '/api/hass/camera/' + encodeURIComponent(currentCamera) + '/snapshot?t=' + Date.now();
+    document.getElementById('btnVidPause').textContent = '▶️ 恢复';
   } else {
     reloadVideo();
+  }
+}
+
+function analyzeCurrentCamera() {
+  if (currentCamera === 'masterpi') {
+    quickAsk('请用小车摄像头看看前面有什么，客观描述给我听。');
+  } else {
+    quickAsk('请调用 hass_view_camera 查看摄像头 ' + currentCamera + ' 的实时画面，客观描述看到了什么。');
+  }
+}
+
+async function loadHassSummary() {
+  try {
+    const data = await apiJson('/api/hass/summary');
+    hassData = data;
+    const stEl = document.getElementById('hassStatusText');
+    if (!data.ok || !data.connected) {
+      stEl.textContent = '⚠️ HASS 未连接: ' + (data.error || '离线');
+      stEl.style.color = '#fca5a5';
+      document.getElementById('hassList').innerHTML = '<div style="font-size:12px;color:var(--muted)">Home Assistant 暂时不可达，请确认 http://192.168.31.97:8123 已开机在线后点「刷新设备」。</div>';
+      return;
+    }
+    const onlineCams = (data.cameras || []).filter(c => c.available).length;
+    const onlineDevs = (data.devices || []).filter(d => d.available).length;
+    stEl.textContent = `✅ ${data.location_name} (v${data.version}) · 在线设备 ${onlineDevs} · 在线摄像头 ${onlineCams}/${(data.cameras || []).length}`;
+    stEl.style.color = '#86efac';
+
+    // Populate camera dropdown dynamically
+    const sel = document.getElementById('camSelect');
+    const prev = currentCamera;
+    sel.innerHTML = '<option value="masterpi">🤖 小车前置摄像头</option>';
+    for (const c of (data.cameras || [])) {
+      const opt = document.createElement('option');
+      opt.value = c.entity_id;
+      opt.textContent = (c.available ? '🟢 ' : '⚪ ') + (c.name || c.entity_id);
+      sel.appendChild(opt);
+    }
+    sel.value = prev;
+    renderHassDevices();
+  } catch (e) {
+    document.getElementById('hassStatusText').textContent = '加载失败: ' + e.message;
+  }
+}
+
+function renderHassDevices() {
+  if (!hassData || !hassData.connected) return;
+  const onlyAvail = document.getElementById('chkHassAvail').checked;
+  const kw = (document.getElementById('hassSearch').value || '').trim().toLowerCase();
+  const root = document.getElementById('hassList');
+  root.innerHTML = '';
+
+  const devs = (hassData.devices || []).filter(d => {
+    if (onlyAvail && !d.available) return false;
+    if (kw && !(d.name.toLowerCase().includes(kw) || d.entity_id.toLowerCase().includes(kw) || d.domain.includes(kw))) return false;
+    return true;
+  });
+
+  if (!devs.length) {
+    root.innerHTML = '<div style="font-size:12px;color:var(--muted)">暂无匹配的在线设备（可取消勾选“仅看在线”查看全部设备）。</div>';
+    return;
+  }
+
+  for (const d of devs.slice(0, 80)) {
+    const row = document.createElement('div');
+    row.className = 'mem-item';
+    const isOn = d.state === 'on' || d.state === 'playing' || d.state === 'open';
+    const stateTag = d.available
+      ? `<span class="badge ${isOn ? 'ok' : ''}" style="font-size:10px;padding:1px 6px">${escapeHtml(d.state)}</span>`
+      : `<span class="badge danger" style="font-size:10px;padding:1px 6px">离线</span>`;
+    row.innerHTML = `<div style="min-width:0;overflow:hidden;text-overflow:ellipsis"><div style="font-weight:600">${escapeHtml(d.name)} ${stateTag}</div><div style="font-size:10px;color:var(--muted)">${escapeHtml(d.entity_id)}</div></div>`;
+    const acts = document.createElement('div');
+    acts.style.cssText = 'display:flex;gap:4px;flex-shrink:0';
+    if (d.available) {
+      const bOn = document.createElement('button');
+      bOn.className = 'btn-sm btn-ok'; bOn.textContent = '开';
+      bOn.onclick = () => controlHass(d.entity_id, 'turn_on');
+      const bOff = document.createElement('button');
+      bOff.className = 'btn-sm'; bOff.textContent = '关';
+      bOff.onclick = () => controlHass(d.entity_id, 'turn_off');
+      acts.appendChild(bOn); acts.appendChild(bOff);
+    }
+    row.appendChild(acts);
+    root.appendChild(row);
+  }
+}
+
+async function controlHass(entityId, action) {
+  const res = await apiJson('/api/hass/control', {
+    method: 'POST',
+    body: JSON.stringify({ entity_id: entityId, action })
+  });
+  if (res.ok) {
+    toast(`已操作 ${res.name} → ${res.new_state}`);
+    loadHassSummary();
+  } else {
+    toast('操作失败: ' + (res.error || '未知错误'));
   }
 }
 
@@ -923,6 +1053,7 @@ function connectSSE() {
 })();
 
 loadCommands();
+loadHassSummary();
 pollStatus();
 setInterval(pollStatus, 3500);
 connectSSE();

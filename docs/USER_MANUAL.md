@@ -1,6 +1,6 @@
 # 幻尔 MasterPi AI 语音视觉机械臂小车 · 用户手册
 
-> **当前版本**：`v1.4`（对应主程序 `assistant.py v6.0` + `web_console.py` 网页控制台 + `offline_commands.py` + `systemd` 开机自启）  
+> **当前版本**：`v1.5`（对应主程序 `assistant.py v6.1` + `hass_client.py` Home Assistant 对接 + `web_console.py` + `offline_commands.py`）  
 > **最后更新**：2026-12-19  
 > **维护约定**：后续每次新增或调整对话、离线口令、视觉、机械臂、底盘或唤醒功能时，同步迭代本手册与树莓派副本 `/home/pi/masterpi_voice/USER_MANUAL.md`。
 
@@ -92,6 +92,13 @@ flowchart LR
 ### 3.4 真实摄像头视觉、状态与报时
 - **真实视觉（`look_camera`）**：实时抓拍 `640×480` 交由 **`qwen3.5-omni-flash`** 客观分析（约 `0.8 秒`），附带画面亮度与超声波距离，看不清或没看到猫会如实回答，绝不编造。
 - **状态与精准报时**：`get_robot_status`（电量/温度/超声波/轮子锁状态/速度档）与 `get_current_time`（准确年月日星期时分）+ `set_led_color`（红绿蓝黄紫青白关）。
+
+### 3.5 Home Assistant 智能家居与全屋摄像头联动（v1.5 新增）
+已接入局域网 Home Assistant（`http://192.168.31.97:8123`，`我的家`，长期访问令牌仅存于树莓派 `0600` 权限 `.masterpi_voice.env`）：
+- **语音/网页控制全屋设备（`hass_control_device`）**：支持按中文名控制开关、灯、插座、空调、风扇、窗帘、电视等，例如 *“把饮水机打开”*、*“关掉鱼缸”*、*“把打印机插座关了”*、*“把空调调到25度”*。
+- **查询家居状态（`hass_list_devices`）**：*“家里现在有哪些在线的智能设备？”*、*“看看家里有哪些摄像头在线？”*。
+- **跨摄像头 AI 视觉巡检（`hass_view_camera`）**：*“帮我看看变焦版摄像头拍到了什么”*、*“看看黑茶窝摄像头里猫在不在”*——直接抓取 HASS 摄像头实时画面交由 `qwen3.5-omni-flash` 客观分析。
+- **网页控制台多摄像头聚合 & 家居面板**：在 `http://192.168.31.210:8090/` 顶部视频下拉框可一键切换 **小车前置摄像头** 与 **全部 HASS 摄像头**，底部新增 **「🏠 智能家居 (HASS)」** 标签页支持搜索与一键开关控制。
 
 ---
 
@@ -231,6 +238,7 @@ ssh pi@192.168.31.210 '/sbin/iwconfig wlan0 | grep -iE "Power Management|Signal"
 
 | 版本 | 日期 | 变更摘要 |
 |---|---|---|
+| **v1.5** | 2026-12-19 | 升级至 **`assistant.py v6.1` + `hass_client.py`**（深度接入 Home Assistant `我的家`）：① 通过 HASS 长期访问令牌（`0600` 存于树莓派 `.masterpi_voice.env`，0 密钥入库）安全对接 `http://192.168.31.97:8123`；② 新增 3 个全模态 AI 工具（`hass_list_devices` / `hass_control_device` / `hass_view_camera`），语音与网页打字均可直接控制全屋开关/灯/插座/空调/窗帘并调用视觉模型巡检任意 HASS 摄像头；③ 网页控制台顶部视频区升级为**多摄像头实时聚合切换器**（小车前置 + HASS 全部摄像头），并新增 **「🏠 智能家居 (HASS)」** 一键控制面板；④ 小米 5GHz 固定 Channel 149 + 树莓派恢复 `country=CN`，彻底根治每 63 秒断网（实测 0 断连 / 0 丢包）。 |
 | **v1.4** | 2026-12-19 | 升级至 **`assistant.py v6.0` + `web_console.py` + `web_ui.html`**（MasterPi Omni-Console 网页聚合控制台 + 60 秒断网根治）：① 新增内置双协议网页控制台（HTTP `:8090` 与自签名 HTTPS `:8443`），聚合 8080 实时视频回传、电量/超声波/Wi-Fi 实时遥测 HUD、在线 AI 打字测试（`qwen-plus` 全套工具调用 + `qwen3.5-omni-flash` 语音播报）、网页麦克风语音输入（HTTPS 16kHz WAV 录音转写+执行）、一键唤醒小车微雪麦实时连续对话、底盘遥控、5 舵机实时滑块、100 条离线口令模拟器、SSE 实时日志流与长期记忆管理；② 修复 `mic_task` 中 `read(6400)` 误发 72 帧/秒的 Bug 为 `readexactly(6400)`（真正 5 帧/秒，减负 93%）；③ 根治树莓派 5GHz 每 60 秒 `wlan0: carrier lost` 问题（`options brcmfmac roamoff=1` + 移除 `lxpanel` 60 秒轮询扫描插件 `dhcpcdui`）。 |
 | **v1.3.2** | 2026-12-18 | 升级至 `assistant.py v5.2`（弱网抗抖 + 断线自动无感重连 + 5GHz Wi-Fi 调优）：① 录音分片调优为 `200 ms`（5 包/秒，无线发包竞争减半），发送/握手超时放宽至 `8s / 15s`；② 对话中途或握手遇网络瞬断时自动重试重连最多 2 次（借助 `memory.json` 自动延续上下文，重连前闪橙灯并播短促上升提示音）；③ 重连全部失败时播放明显的三连下降断网提示音 + 橙灯闪 3 下，彻底告别“静默消失”；④ 树莓派 Wi-Fi 优先接入 5GHz 频段（保留 2.4GHz 作为自动回退）。 |
 | **v1.3.1** | 2026-12-17 | 升级至 `assistant.py v5.1`（弱网防卡死加固）：① 修复弱 Wi-Fi 下 TCP `Send-Q` 拥塞叠加 90 秒超时向云端发送道别导致会话卡死、后续“你好”无法触发的问题；② 90 秒空闲超时改为纯本地 `paplay` 两声轻柔下降休眠提示音（0 网络依赖、支持 `MASTERPI_IDLE_TIMEOUT_SEC` 配置）；③ 全链路补齐硬超时与强退兜底（`ws.send` 5s、`ws.close` 3s + `transport.abort()`、`parecord` 读超时、45s 响应卡顿兜底、优雅道别 10s 兜底）；④ 修复 `want_end` 与 `FIRST_COMPLETED` 竞态，保证主动说“拜拜”完整播完道别再切回待机。 |

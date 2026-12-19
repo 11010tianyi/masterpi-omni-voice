@@ -1,7 +1,7 @@
 #!/usr/bin/python3
 # -*- coding: utf-8 -*-
 """
-MasterPi Dual-Mode Offline + Online AI Assistant + Omni-Console Web UI (v6.0 / Manual v1.4)
+MasterPi Dual-Mode Offline + Online AI Assistant + Omni-Console Web UI + Home Assistant (v6.1 / Manual v1.5)
 Dual-Mode Routing on WonderEcho I2C 0x34 (reg 0x64):
   - 0x09 (停止 / 停下): Global highest-priority emergency stop (halts wheels, offline actions,
     MasterPi builtin visual modes, and exits active AI conversation).
@@ -42,6 +42,9 @@ from offline_commands import (
     ASR_RESULT_ADDR,
     CAM_URL,
 )
+from hass_client import HassClient
+
+HASS = HassClient()
 
 from smbus2 import SMBus
 import cv2
@@ -86,7 +89,11 @@ BASE_SYSTEM_PROMPT = (
     "4. 凡是主人问“几点了、今天几号”，必须先调用 get_current_time 获取准确时间。"
     "5. 凡是主人让你“记住某件事”或告知重要偏好/规矩，调用 remember_fact 永久记住；让你忘掉某件事，调用 forget_fact。"
     "6. 凡是主人问电量、温度或前方距离，调用 get_robot_status。"
-    "7. 如果主人说拜拜、再见或让你休息，简短道别并调用 end_conversation。"
+    "7. 你已接入家里的 Home Assistant 智能家居系统："
+    "   - 查家里有哪些智能设备、摄像头或温湿度/门磁状态，调用 hass_list_devices；"
+    "   - 控制家里的开关、灯、插座（如饮水机、鱼缸、打印机）、空调、风扇、窗帘、电视等，调用 hass_control_device；"
+    "   - 主人让你看家里的固定摄像头（如变焦版直播、黑茶窝、客厅小白等）时，调用 hass_view_camera 实时抓拍分析。"
+    "8. 如果主人说拜拜、再见或让你休息，简短道别并调用 end_conversation。"
 )
 
 TOOLS = [
@@ -197,6 +204,45 @@ TOOLS = [
                 "color": {"type": "string", "enum": ["red", "green", "blue", "yellow", "purple", "cyan", "white", "off"]}
             },
             "required": ["color"]
+        }
+    },
+    {
+        "type": "function",
+        "name": "hass_list_devices",
+        "description": "查询家里 Home Assistant 中的智能家居设备、摄像头或传感器当前状态（如开关、灯、空调、摄像头、温湿度）",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "domain": {"type": "string", "description": "可选过滤域，如 switch, light, camera, climate, fan, cover, media_player, sensor"},
+                "keyword": {"type": "string", "description": "可选关键词，如 饮水机、鱼缸、灯、摄像头、温度"},
+                "only_available": {"type": "boolean", "description": "是否仅返回当前在线设备，默认 true"}
+            }
+        }
+    },
+    {
+        "type": "function",
+        "name": "hass_control_device",
+        "description": "控制家里 Home Assistant 中的智能设备（支持按中文名称如“饮水机”、“鱼缸”、“打印机”、“客厅灯”或 entity_id 控制开关/调温/调亮度）",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string", "description": "设备中文名或 entity_id，如 饮水机、鱼缸、switch.yun_cha_zuo_3"},
+                "action": {"type": "string", "enum": ["turn_on", "turn_off", "toggle", "open", "close", "set_temperature", "set_brightness", "play", "pause", "stop"]},
+                "value": {"type": "number", "description": "可选数值（如目标温度或亮度百分比 1-100）"}
+            },
+            "required": ["target", "action"]
+        }
+    },
+    {
+        "type": "function",
+        "name": "hass_view_camera",
+        "description": "抓取家里 Home Assistant 某个摄像头（如变焦版直播、黑茶窝、客厅小白等）的实时画面，并用视觉模型客观描述看到的内容",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "camera": {"type": "string", "description": "摄像头名称或 entity_id，如 变焦版直播、camera.zoom_083ac1_live；留空则自动选第一个在线摄像头"},
+                "question": {"type": "string", "description": "想重点确认的问题，如 有没有猫、灯开着吗"}
+            }
         }
     },
     {
@@ -566,53 +612,78 @@ def get_current_time():
     }
 
 
+def analyze_jpeg_with_vision(api_key, jpg_bytes, question="", source_label="机器人摄像头"):
+    img = cv2.imdecode(np.frombuffer(jpg_bytes, np.uint8), cv2.IMREAD_COLOR)
+    if img is None:
+        return {"ok": False, "error": source_label + "画面解码失败"}
+    mean_luma = float(np.mean(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)))
+    h, w = img.shape[:2]
+    if w > 800:
+        nh = int(round(h * 800.0 / w))
+        small = cv2.resize(img, (800, nh))
+    else:
+        small = img
+    ok, buf = cv2.imencode(".jpg", small, [int(cv2.IMWRITE_JPEG_QUALITY), 78])
+    if not ok:
+        return {"ok": False, "error": "图像编码失败"}
+    b64 = base64.b64encode(buf.tobytes()).decode("ascii")
+
+    prompt = (
+        "你是{}视觉模块。请严格根据这张真实照片，用1到2句简短中文客观回答看到了什么。"
+        "如果画面很黑/看不清或没有看到猫，就诚实说看不清或没看到，绝对禁止编造不存在的物体或动物。"
+    ).format(source_label)
+    if question:
+        prompt += " 用户重点问：" + str(question)
+
+    payload = {
+        "model": VISION_MODEL,
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + b64}},
+                {"type": "text", "text": prompt},
+            ]
+        }]
+    }
+    req = urllib.request.Request(
+        VISION_URL,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Authorization": "Bearer " + api_key, "Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=14) as r:
+        res = json.loads(r.read().decode("utf-8"))
+    desc = res["choices"][0]["message"]["content"].strip()
+    return {
+        "ok": True,
+        "brightness_0_to_255": round(mean_luma, 1),
+        "scene_description": desc,
+    }
+
+
 def look_camera_real(ctrl, api_key, question=""):
     try:
         jpg = urllib.request.urlopen(CAM_URL, timeout=3.0).read()
-        img = cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_COLOR)
-        if img is None:
-            return {"ok": False, "error": "摄像头画面解码失败"}
-        mean_luma = float(np.mean(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)))
-        small = cv2.resize(img, (640, 480))
-        ok, buf = cv2.imencode(".jpg", small, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
-        if not ok:
-            return {"ok": False, "error": "图像编码失败"}
-        b64 = base64.b64encode(buf.tobytes()).decode("ascii")
-
-        prompt = (
-            "你是机器人摄像头视觉模块。请严格根据这张真实照片，用1到2句简短中文客观回答看到了什么。"
-            "如果画面很黑/看不清或没有看到猫，就诚实说看不清或没看到，绝对禁止编造不存在的物体或动物。"
-        )
-        if question:
-            prompt += " 用户重点问：" + str(question)
-
-        payload = {
-            "model": VISION_MODEL,
-            "messages": [{
-                "role": "user",
-                "content": [
-                    {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + b64}},
-                    {"type": "text", "text": prompt},
-                ]
-            }]
-        }
-        req = urllib.request.Request(
-            VISION_URL,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Authorization": "Bearer " + api_key, "Content-Type": "application/json"},
-        )
-        with urllib.request.urlopen(req, timeout=12) as r:
-            res = json.loads(r.read().decode("utf-8"))
-        desc = res["choices"][0]["message"]["content"].strip()
-        sonar_mm = ctrl.read_sonar_median(3)
-        return {
-            "ok": True,
-            "brightness_0_to_255": round(mean_luma, 1),
-            "front_obstacle_cm": round(sonar_mm / 10.0, 1) if sonar_mm else None,
-            "scene_description": desc,
-        }
+        res = analyze_jpeg_with_vision(api_key, jpg, question=question, source_label="小车前置摄像头")
+        if res.get("ok"):
+            sonar_mm = ctrl.read_sonar_median(3)
+            res["front_obstacle_cm"] = round(sonar_mm / 10.0, 1) if sonar_mm else None
+        return res
     except Exception as e:
         log("look_camera_real failed: " + str(e))
+        return {"ok": False, "error": str(e)}
+
+
+def hass_view_camera_real(api_key, camera="", question=""):
+    try:
+        jpg, item, err = HASS.get_camera_snapshot(camera)
+        if err or not jpg:
+            return {"ok": False, "camera": item["name"] if item else camera, "error": err or "抓拍失败"}
+        res = analyze_jpeg_with_vision(api_key, jpg, question=question, source_label="家里摄像头(" + item["name"] + ")")
+        res["entity_id"] = item["entity_id"]
+        res["camera_name"] = item["name"]
+        return res
+    except Exception as e:
+        log("hass_view_camera_real failed: " + str(e))
         return {"ok": False, "error": str(e)}
 
 
@@ -1073,6 +1144,8 @@ async def run_conversation_session(ctrl, api_key, stop_event, greet_text=None, b
                                 rgb = cmap.get(args.get("color", "off"), (0, 0, 0))
                                 await loop.run_in_executor(None, ctrl.set_rgb, *rgb)
                                 result = {"ok": True, "color": args.get("color")}
+                            elif name in ("hass_list_devices", "hass_control_device", "hass_view_camera"):
+                                result = await loop.run_in_executor(None, execute_tool_sync, ctrl, api_key, name, args)
                             elif name == "end_conversation":
                                 state["want_end"] = True
                                 state["goodbye_deadline"] = time.time() + GOODBYE_MAX_WAIT_SEC
@@ -1287,6 +1360,29 @@ def execute_tool_sync(ctrl, api_key, name, args):
         rgb = cmap.get(args.get("color", "off"), (0, 0, 0))
         ctrl.set_rgb(*rgb)
         return {"ok": True, "color": args.get("color")}
+    elif name == "hass_list_devices":
+        try:
+            items = HASS.list_entities(
+                domain=args.get("domain"),
+                keyword=args.get("keyword"),
+                only_available=bool(args.get("only_available", True)),
+                limit=30,
+            )
+            return {"ok": True, "count": len(items), "devices": items}
+        except Exception as e:
+            return {"ok": False, "error": "{}: {}".format(type(e).__name__, e)}
+    elif name == "hass_control_device":
+        return HASS.control_device(
+            target=args.get("target", ""),
+            action=args.get("action", "toggle"),
+            value=args.get("value", None),
+        )
+    elif name == "hass_view_camera":
+        return hass_view_camera_real(
+            api_key,
+            camera=args.get("camera", ""),
+            question=args.get("question", ""),
+        )
     return {"ok": False, "error": "unknown tool " + str(name)}
 
 
@@ -1400,12 +1496,17 @@ class RuntimeBridge:
     def __init__(self, ctrl, loop):
         self.ctrl = ctrl
         self.loop = loop
+        self.hass = HASS
         self.event_hub = EVENT_HUB
         self.mode = "standby"
         self.started_at = time.time()
         self.chat_lock = threading.Lock()
         self.web_start_realtime_flag = threading.Event()
         self.web_stop_flag = threading.Event()
+
+    def analyze_hass_camera(self, entity_id, question=""):
+        api_key = load_api_key()
+        return hass_view_camera_real(api_key, camera=entity_id, question=question)
 
     def log(self, msg):
         log(msg)
@@ -1430,6 +1531,7 @@ class RuntimeBridge:
         st["uptime_sec"] = int(time.time() - self.started_at)
         st["wifi"] = read_wifi_info()
         st["speaker_vol"] = int(self.ctrl.state.get("speaker_vol", 80))
+        st["hass_configured"] = self.hass.is_configured()
         return st
 
     def get_memory(self):
@@ -1605,8 +1707,8 @@ async def main():
         ctrl.set_rgb(0, 0, 0)
         return
 
-    log("READY_DUALMODE_V6.0 standby (Web :{} / HTTPS :{} | 0x1A/0xB2 -> Bailian AI | 96 cmds -> offline | 0x09 -> STOP | idle={:.0f}s)".format(
-        WEB_HTTP_PORT, WEB_HTTPS_PORT, IDLE_TIMEOUT_SEC
+    log("READY_DUALMODE_V6.1 standby (Web :{} / HTTPS :{} | HASS={} | 0x1A/0xB2 -> Bailian AI | 96 cmds -> offline | 0x09 -> STOP | idle={:.0f}s)".format(
+        WEB_HTTP_PORT, WEB_HTTPS_PORT, "ON" if HASS.is_configured() else "OFF", IDLE_TIMEOUT_SEC
     ))
     ctrl.set_rgb(0, 20, 40)
 
