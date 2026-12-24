@@ -449,9 +449,18 @@
         </div>
       </div>
       <div class="chat-toolbar">
-        <div style="display:flex;gap:12px;flex-wrap:wrap">
-          <label class="chk"><input type="checkbox" id="chkSpeakRobot" checked /> 🔊 小车喇叭同步播报</label>
-          <label class="chk"><input type="checkbox" id="chkSpeakWeb" /> 💻 网页本机也播语音</label>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          <select id="selVoiceMode" onchange="saveAiSettings()" style="background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:3px 7px;font-size:12px">
+            <option value="smart_flagship">🧠 高智商旗舰语音（默认）</option>
+            <option value="fast_realtime">⚡ 极速实时语音（低延迟）</option>
+          </select>
+          <select id="selChatModel" onchange="saveAiSettings()" style="background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:3px 7px;font-size:12px">
+            <option value="qwen-max">qwen-max（旗舰·快）</option>
+            <option value="qwen3.5-plus">qwen3.5-plus（深度）</option>
+            <option value="qwen-plus">qwen-plus（均衡）</option>
+          </select>
+          <label class="chk"><input type="checkbox" id="chkSpeakRobot" checked /> 🔊 小车播报</label>
+          <label class="chk"><input type="checkbox" id="chkSpeakWeb" /> 💻 网页播报</label>
         </div>
         <span id="micHint" style="color:var(--muted)"></span>
       </div>
@@ -979,6 +988,20 @@ async function toggleWebMic() {
   }
 }
 
+async function saveAiSettings() {
+  const voice_mode = document.getElementById('selVoiceMode').value;
+  const chat_model = document.getElementById('selChatModel').value;
+  const res = await apiJson('/api/settings', {
+    method: 'POST',
+    body: JSON.stringify({ voice_mode, chat_model })
+  });
+  if (res.ok) {
+    toast(`已切换：${voice_mode === 'smart_flagship' ? '高智商旗舰语音' : '极速实时语音'} · 大脑 ${chat_model}`);
+  } else {
+    toast('切换失败: ' + (res.error || ''));
+  }
+}
+
 async function pollStatus() {
   try {
     const s = await apiJson('/api/status');
@@ -999,9 +1022,17 @@ async function pollStatus() {
     wheelLocked = !!s.wheels_locked;
     updateLockUI();
 
+    if (s.voice_mode && document.activeElement !== document.getElementById('selVoiceMode')) {
+      document.getElementById('selVoiceMode').value = s.voice_mode;
+    }
+    if (s.chat_model && document.activeElement !== document.getElementById('selChatModel')) {
+      document.getElementById('selChatModel').value = s.chat_model;
+    }
+
     const modeMap = {
       standby: ['待机就绪', 'ok'],
-      online_realtime: ['小车实时语音对话中', 'ai'],
+      online_flagship: ['旗舰高智商语音中 (' + (s.chat_model || 'qwen-max') + ')', 'ai'],
+      online_realtime: ['极速实时语音中', 'ai'],
       web_thinking: ['网页 AI 处理中', 'ai'],
       offline_action: ['离线动作执行中', 'warn'],
     };

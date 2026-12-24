@@ -1,12 +1,17 @@
 #!/usr/bin/python3
 # -*- coding: utf-8 -*-
 """
-Home Assistant (HASS) REST API client for MasterPi-OmniVoice (v1.5)
-Reads HASS_URL and HASS_TOKEN from /home/pi/.masterpi_voice.env (chmod 600) or environment.
-Never logs or exposes tokens.
+Home Assistant (HASS) REST API client for MasterPi-OmniVoice (v2.0)
+Features:
+  - Reads HASS_URL and HASS_TOKEN from /home/pi/.masterpi_voice.env (chmod 600) or environment.
+  - Homophone & alias tolerant Chinese entity matching (e.g. 小猪窝 -> 小茱窝).
+  - Multi-entity same-device snapshot fallback (e.g. camera_control 500 -> motion_event OK).
+  - NEVER silently falls back to an unrelated camera when user named a specific camera.
+  - Cached compact prompt context for dynamic LLM system prompt injection.
 """
 import json
 import os
+import time
 import urllib.error
 import urllib.request
 
@@ -22,6 +27,37 @@ SENSOR_CLASSES = (
     "temperature", "humidity", "motion", "occupancy",
     "door", "window", "illuminance", "pm25", "co2", "power", "battery",
 )
+
+# Common ASR homophone / pronunciation normalization pairs
+HOMOPHONE_MAP = (
+    ("小猪窝", "小茱窝"),
+    ("小朱窝", "小茱窝"),
+    ("小珠窝", "小茱窝"),
+    ("小竹窝", "小茱窝"),
+    ("小主窝", "小茱窝"),
+    ("小猪", "小茱"),
+    ("黑查窝", "黑茶窝"),
+    ("黑差窝", "黑茶窝"),
+    ("客厅小百", "客厅小白"),
+    ("y二", "y2"),
+    ("外二", "y2"),
+    ("歪二", "y2"),
+    ("四变焦", "zoom"),
+    ("4变焦", "zoom"),
+    ("变焦版", "zoom"),
+    ("变焦", "zoom"),
+)
+
+GENERIC_CAMERA_QUERIES = (
+    "", "摄像头", "摄像机", "家里摄像头", "家里的摄像头", "家里摄像机", "家里", "任意", "默认",
+)
+
+
+def normalize_query(text):
+    s = (text or "").strip().lower()
+    for src, dst in HOMOPHONE_MAP:
+        s = s.replace(src, dst)
+    return s
 
 
 def load_hass_config(env_path=ENV_PATH):
@@ -49,6 +85,8 @@ def load_hass_config(env_path=ENV_PATH):
 class HassClient:
     def __init__(self, env_path=ENV_PATH):
         self.env_path = env_path
+        self._prompt_cache = ""
+        self._prompt_cache_ts = 0.0
 
     def _creds(self):
         return load_hass_config(self.env_path)
@@ -109,7 +147,8 @@ class HassClient:
 
     def list_entities(self, domain=None, keyword=None, only_available=True, limit=40):
         states = self.get_states()
-        kw = (keyword or "").strip().lower()
+        kw_raw = (keyword or "").strip().lower()
+        kw_norm = normalize_query(kw_raw)
         dom_filter = (domain or "").strip().lower()
         results = []
         for s in states:
@@ -120,12 +159,12 @@ class HassClient:
                 continue
             if only_available and not item["available"]:
                 continue
-            if kw:
+            if kw_raw:
                 hay = (item["entity_id"] + " " + item["name"]).lower()
-                if kw not in hay:
+                hay_norm = normalize_query(hay)
+                if kw_raw not in hay and kw_norm not in hay_norm:
                     continue
             results.append(item)
-        # Prefer available first, then domain, then name
         results.sort(key=lambda x: (0 if x["available"] else 1, x["domain"], x["name"]))
         return results[:limit]
 
@@ -148,7 +187,6 @@ class HassClient:
             if dom == "camera":
                 cameras.append(item)
             elif dom in CONTROLLABLE_DOMAINS:
-                # Skip noisy internal/meta switches unless named nicely
                 if dom == "button" and item["name"] == "信息":
                     continue
                 devices.append(item)
@@ -171,12 +209,55 @@ class HassClient:
             "sensors": sensors[:40],
         }
 
-    def find_best_entity(self, query, allowed_domains=None):
-        q = (query or "").strip()
-        if not q:
-            return None
+    def get_prompt_context(self, ttl=45.0):
+        """Return compact live HASS camera & device roster for LLM system prompt injection."""
+        if not self.is_configured():
+            return ""
+        now = time.time()
+        if self._prompt_cache and (now - self._prompt_cache_ts) < ttl:
+            return self._prompt_cache
+        try:
+            sm = self.get_summary()
+            if not sm.get("connected"):
+                return ""
+            cams = [c for c in sm.get("cameras", []) if c.get("available")]
+            cam_lines = []
+            for c in cams[:12]:
+                cam_lines.append("  - {} ({})".format(c["name"], c["entity_id"]))
+            devs = [
+                d for d in sm.get("devices", [])
+                if d.get("available") and d["domain"] in ("light", "switch", "climate", "fan", "cover", "media_player")
+                and "指示灯" not in d["name"] and "勿扰" not in d["name"] and "移动侦测" not in d["name"]
+            ]
+            dev_lines = []
+            for d in devs[:20]:
+                dev_lines.append("  - {} [{}] ({})".format(d["name"], d["state"], d["entity_id"]))
+            parts = ["\n【Home Assistant 当前在线摄像头与家居实况（调用工具时请严格使用以下真实名称或 entity_id）】"]
+            if cam_lines:
+                parts.append("在线摄像头：\n" + "\n".join(cam_lines))
+                parts.append("同音提示：主人说“小猪窝”指的是“小茱窝”。调用 hass_view_camera 后必须如实播报返回的 camera_name，若找不到或报错绝不可张冠李戴。")
+            if dev_lines:
+                parts.append("主要在线可控设备：\n" + "\n".join(dev_lines))
+            txt = "\n".join(parts)
+            self._prompt_cache = txt
+            self._prompt_cache_ts = now
+            return txt
+        except Exception:
+            return self._prompt_cache or ""
+
+    def find_matching_entities(self, query, allowed_domains=None, limit=8):
+        q_raw = (query or "").strip()
+        if not q_raw:
+            return []
         states = self.get_states()
-        q_low = q.lower()
+        q_low = q_raw.lower()
+        q_norm = normalize_query(q_low)
+        # Strip generic suffixes for fuzzy token matching
+        q_core = q_norm
+        for noise in ("摄像头", "摄像机", "直播", "画面", "开关", "插座", "控制", "camera", "control", "的"):
+            q_core = q_core.replace(noise, "")
+        q_core = q_core.strip()
+
         scored = []
         for s in states:
             item = self._format_entity(s)
@@ -184,40 +265,50 @@ class HassClient:
                 continue
             eid_low = item["entity_id"].lower()
             name_low = item["name"].lower()
+            name_norm = normalize_query(name_low)
+            hay_norm = normalize_query(eid_low + " " + name_low)
             score = 0
             if eid_low == q_low:
-                score = 100
-            elif name_low == q_low:
-                score = 95
-            elif q_low in name_low:
-                score = 75
-            elif q_low in eid_low:
-                score = 65
-            else:
-                # Partial character overlap for natural Chinese phrases like "变焦摄像头" vs "变焦版直播"
-                tokens = [t for t in q_low.replace("摄像头", "").replace("摄像机", "").replace("开关", "").split() if t]
-                if not tokens and len(q_low) >= 2:
-                    tokens = [q_low[:2]]
-                if any(t in name_low or t in eid_low for t in tokens if len(t) >= 2):
-                    score = 45
+                score = 120
+            elif name_low == q_low or name_norm == q_norm:
+                score = 110
+            elif q_low in name_low or q_norm in name_norm:
+                score = 90
+            elif q_low in eid_low or q_norm in hay_norm:
+                score = 80
+            elif q_core and len(q_core) >= 2 and (q_core in name_norm or q_core in hay_norm):
+                score = 70
             if score > 0:
                 if item["available"]:
-                    score += 30
-                if item["domain"] in ("light", "switch", "climate", "fan", "cover", "camera", "media_player"):
-                    score += 5
-                # Prefer clean Chinese name without duplicate " Switch" suffix when tied
+                    score += 35
+                # For cameras, prefer fast snapshot entities over slow _live RTSP streams
+                if item["domain"] == "camera":
+                    if eid_low.endswith("_live"):
+                        score -= 8
+                    elif "camera_control" in eid_low:
+                        score += 4
+                    elif "motion_event" in eid_low:
+                        score += 2
                 if not name_low.endswith(" switch"):
                     score += 2
                 scored.append((score, item))
-        if not scored:
-            return None
         scored.sort(key=lambda x: x[0], reverse=True)
-        return scored[0][1]
+        return [it for _, it in scored[:limit]]
+
+    def find_best_entity(self, query, allowed_domains=None):
+        matches = self.find_matching_entities(query, allowed_domains=allowed_domains, limit=1)
+        return matches[0] if matches else None
 
     def control_device(self, target, action="toggle", value=None):
         item = self.find_best_entity(target, allowed_domains=CONTROLLABLE_DOMAINS)
         if not item:
-            return {"ok": False, "error": "在 Home Assistant 中未找到匹配的设备: " + str(target)}
+            avail = self.list_entities(only_available=True, limit=15)
+            names = [d["name"] for d in avail if d["domain"] in ("light", "switch", "climate", "fan", "cover", "media_player")][:10]
+            return {
+                "ok": False,
+                "error": "在 Home Assistant 中未找到匹配的设备: " + str(target),
+                "available_examples": names,
+            }
         if not item["available"]:
             return {"ok": False, "entity_id": item["entity_id"], "name": item["name"], "error": "该设备当前在 HASS 中离线(unavailable)"}
 
@@ -275,20 +366,38 @@ class HassClient:
             return {"ok": False, "entity_id": eid, "name": item["name"], "error": "{}: {}".format(type(e).__name__, e)}
 
     def get_camera_snapshot(self, camera_query):
-        item = self.find_best_entity(camera_query, allowed_domains=("camera",))
-        if not item:
-            # Fallback to first available camera if user just said "家里摄像头"
-            cams = self.list_entities(domain="camera", only_available=True, limit=5)
-            item = cams[0] if cams else None
-        if not item:
-            return None, None, "未找到可用的 Home Assistant 摄像头"
-        if not item["available"]:
-            return None, item, "摄像头 {} 当前离线(unavailable)".format(item["name"])
-        try:
-            jpg, _ = self._request("GET", "/api/camera_proxy/" + item["entity_id"], timeout=10.0, raw=True)
-            return jpg, item, None
-        except Exception as e:
-            return None, item, "{}: {}".format(type(e).__name__, e)
+        """
+        Fetch JPEG snapshot for a named HASS camera.
+        - Supports homophone matching (e.g. 小猪窝 -> 小茱窝) and automatic sibling entity fallback
+          (e.g. if camera_control returns HTTP 500, automatically tries matching motion_event).
+        - NEVER silently falls back to an unrelated camera when the user specified a camera name!
+        """
+        q = (camera_query or "").strip()
+        is_generic = q.lower() in GENERIC_CAMERA_QUERIES
+        if is_generic:
+            candidates = self.list_entities(domain="camera", only_available=True, limit=8)
+        else:
+            candidates = self.find_matching_entities(q, allowed_domains=("camera",), limit=5)
+
+        if not candidates:
+            all_online = self.list_entities(domain="camera", only_available=True, limit=12)
+            names = [c["name"] for c in all_online]
+            return None, None, "未找到名为「{}」的摄像头；当前 HASS 在线摄像头有：{}".format(q, "、".join(names) if names else "无")
+
+        errors = []
+        for item in candidates:
+            if not item["available"]:
+                errors.append("{}(离线)".format(item["name"]))
+                continue
+            try:
+                jpg, _ = self._request("GET", "/api/camera_proxy/" + item["entity_id"], timeout=8.0, raw=True)
+                if jpg and len(jpg) > 500 and jpg[:2] == b"\xff\xd8":
+                    return jpg, item, None
+                errors.append("{}(返回非JPEG)".format(item["name"]))
+            except Exception as e:
+                errors.append("{}({})".format(item["name"], type(e).__name__ + ": " + str(e)))
+
+        return None, candidates[0], "匹配到的摄像头暂时均无法抓拍：" + "; ".join(errors)
 
     def open_camera_stream(self, entity_id):
         url, token = self._creds()

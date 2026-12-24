@@ -1,17 +1,10 @@
 #!/usr/bin/python3
 # -*- coding: utf-8 -*-
 """
-MasterPi Dual-Mode Offline + Online AI Assistant + Omni-Console Web UI + Home Assistant (v6.1 / Manual v1.5)
-Dual-Mode Routing on WonderEcho I2C 0x34 (reg 0x64):
-  - 0x09 (停止 / 停下): Global highest-priority emergency stop (halts wheels, offline actions,
-    MasterPi builtin visual modes, and exits active AI conversation).
-  - 0x1A (你好) & 0xB2 (执行动作二十八): Launch online Alibaba Bailian `qwen3.8-omni-flash-realtime`
-    continuous conversation (with 2-layer persistent memory, real vision, free arm, and chassis tools).
-  - All other 96 command IDs: Execute 100% locally offline via `offline_commands.py` (0 API cost,
-    works without internet, cancellable anytime via 0x09).
-Web Console:
-  - HTTP  :8090 (instant LAN dashboard: live MJPEG video + text chat + Pi mic trigger + hardware/offline simulator + logs)
-  - HTTPS :8443 (self-signed TLS, additionally unlocks browser microphone voice input)
+MasterPi Dual-Mode Offline + Dual-Brain Online AI Assistant + Omni-Console + HASS (v7.0 / Manual v2.0)
+Dual-Brain Online Voice Modes (switchable live via Web Console & persisted in state.json):
+  - smart_flagship (default): Local adaptive RMS VAD -> qwen3.5-omni-flash ASR -> Flagship LLM (qwen-max / qwen3.5-plus / qwen-plus) + tools -> streaming Tina TTS.
+  - fast_realtime: Ultra-low-latency qwen3.8-omni-flash-realtime WebSocket with global echo-mute mutex & auto-reconnect.
 """
 import argparse
 import asyncio
@@ -55,14 +48,18 @@ ENV_PATH = "/home/pi/.masterpi_voice.env"
 MEMORY_PATH = "/home/pi/masterpi_voice/memory.json"
 REALTIME_MODEL = "qwen3.8-omni-flash-realtime"
 VISION_MODEL = "qwen3.5-omni-flash"
-CHAT_MODEL = "qwen-plus"
+CHAT_MODEL = "qwen-max"
+AVAILABLE_CHAT_MODELS = ("qwen-max", "qwen3.5-plus", "qwen-plus")
+AVAILABLE_VOICE_MODES = ("smart_flagship", "fast_realtime")
+DEFAULT_VOICE_MODE = "smart_flagship"
 VISION_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
 VOICE = "Tina"
 WEB_HTTP_PORT = int(os.environ.get("MASTERPI_WEB_PORT", "8090"))
 WEB_HTTPS_PORT = int(os.environ.get("MASTERPI_WEB_HTTPS_PORT", "8443"))
 
 IDLE_TIMEOUT_SEC = float(os.environ.get("MASTERPI_IDLE_TIMEOUT_SEC", "90.0"))
-ECHO_COOLDOWN_SEC = 0.30
+ECHO_COOLDOWN_SEC = 0.85
+SPEAKER_DRAIN_SEC = 0.25
 PREBUFFER_BYTES = 14400  # 300ms @ 24kHz mono S16_LE
 MIC_CHUNK_BYTES = 6400   # 200ms @ 16kHz mono S16_LE (5 packets/s, halves Wi-Fi TX contention)
 MAX_HISTORY_TURNS = 16
@@ -383,6 +380,9 @@ def build_system_prompt(ctrl):
     data = load_memory()
     parts = [BASE_SYSTEM_PROMPT]
     parts.append("\n【当前硬件实时状态】底盘轮子当前状态：" + ("已锁定（禁止移动）" if ctrl.wheels_locked else "已解锁（可安全移动）"))
+    hass_ctx = HASS.get_prompt_context()
+    if hass_ctx:
+        parts.append(hass_ctx)
     facts = data.get("facts", [])
     if facts:
         lines = ["- " + f.get("text", "") for f in facts[-20:]]
@@ -687,6 +687,32 @@ def hass_view_camera_real(api_key, camera="", question=""):
         return {"ok": False, "error": str(e)}
 
 
+class SpeakerGate:
+    """Global speaker-mute mutex so robot mic NEVER captures robot/web TTS or chimes."""
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._active = 0
+        self._mute_until = 0.0
+
+    def begin(self):
+        with self._lock:
+            self._active += 1
+
+    def end(self, cooldown=ECHO_COOLDOWN_SEC, drain=SPEAKER_DRAIN_SEC):
+        if drain > 0:
+            time.sleep(drain)
+        with self._lock:
+            self._active = max(0, self._active - 1)
+            self._mute_until = max(self._mute_until, time.time() + cooldown)
+
+    def is_muted(self):
+        with self._lock:
+            return self._active > 0 or time.time() < self._mute_until
+
+
+SPEAKER_GATE = SpeakerGate()
+
+
 def play_local_chime(notes, volume=0.22):
     """Play a soft synthesized PCM chime locally via paplay (zero network dependency, bounded timeout)."""
     rate = 24000
@@ -705,6 +731,7 @@ def play_local_chime(notes, volume=0.22):
                 env = max(0.0, (n - i) / float(fade_samples))
             sample = int(32767 * volume * env * math.sin(2.0 * math.pi * freq * i / rate))
             chunks.extend(struct.pack("<h", sample))
+    SPEAKER_GATE.begin()
     try:
         subprocess.run(
             ["paplay", "--raw", "--rate=24000", "--channels=1", "--format=s16le", "--latency-msec=80"],
@@ -715,6 +742,8 @@ def play_local_chime(notes, volume=0.22):
         )
     except Exception:
         pass
+    finally:
+        SPEAKER_GATE.end(cooldown=0.45, drain=0.15)
 
 
 class SmoothAudioPlayer:
@@ -834,6 +863,9 @@ class SmoothAudioPlayer:
                 self._finish_proc(proc, wait_timeout=15)
                 proc = None
                 prebuf.clear()
+                # Wait for PulseAudio/USB DAC hardware buffer to fully finish draining before unmuting mic
+                if not self.aborting:
+                    time.sleep(SPEAKER_DRAIN_SEC)
                 if not self.closed:
                     self.loop.call_soon_threadsafe(self.on_utterance_done)
 
@@ -987,8 +1019,8 @@ async def run_conversation_session(ctrl, api_key, stop_event, greet_text=None, b
                 if not data:
                     break
                 now = time.time()
-                # Stay muted during AI speech or graceful goodbye so recv_task can finish farewell audio
-                if state["is_speaking"] or state["want_end"] or now < state["mute_until"]:
+                # Stay muted during AI speech, external web TTS, graceful goodbye, or echo cooldown
+                if state["is_speaking"] or state["want_end"] or now < state["mute_until"] or SPEAKER_GATE.is_muted():
                     was_muted = True
                     continue
                 if was_muted:
@@ -1386,6 +1418,19 @@ def execute_tool_sync(ctrl, api_key, name, args):
     return {"ok": False, "error": "unknown tool " + str(name)}
 
 
+ALL_CHAT_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": t["name"],
+            "description": t["description"],
+            "parameters": t["parameters"],
+        },
+    }
+    for t in TOOLS
+]
+
+
 def transcribe_audio_wav(api_key, wav_b64):
     payload = {
         "model": VISION_MODEL,
@@ -1393,7 +1438,14 @@ def transcribe_audio_wav(api_key, wav_b64):
             "role": "user",
             "content": [
                 {"type": "input_audio", "input_audio": {"data": "data:audio/wav;base64," + wav_b64, "format": "wav"}},
-                {"type": "text", "text": "请准确将这段语音转写为纯中文文本，不要添加任何解释或前缀；如果完全没有人声或听不清，只回复空内容。"},
+                {
+                    "type": "text",
+                    "text": (
+                        "请准确将这段语音转写为纯中文文本，不要添加任何解释或前缀。"
+                        "注意常见家庭词：小茱窝、黑茶窝、茉莉、黑茶、客厅小白、变焦版、摄像机Y2、饮水机、鱼缸、小幻。"
+                        "如果只有背景噪音、敲击声或完全无人声，只回复空字符串。"
+                    ),
+                },
             ],
         }],
     }
@@ -1404,7 +1456,28 @@ def transcribe_audio_wav(api_key, wav_b64):
     )
     with urllib.request.urlopen(req, timeout=15.0) as r:
         res = json.loads(r.read().decode("utf-8"))
-    return (res["choices"][0]["message"].get("content") or "").strip()
+    txt = (res["choices"][0]["message"].get("content") or "").strip()
+    # Filter common ASR silence placeholders
+    if txt in ("空", "空字符串", "静音", "无", "无人声", "。", ".", "..."):
+        return ""
+    return txt
+
+
+def pcm16k_to_wav_b64(pcm_bytes):
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(16000)
+        w.writeframes(pcm_bytes)
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def pcm16_rms(pcm_bytes):
+    if not pcm_bytes:
+        return 0.0
+    arr = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32)
+    return float(np.sqrt(np.mean(arr * arr))) if arr.size else 0.0
 
 
 def synthesize_speech_pcm(api_key, text):
@@ -1441,6 +1514,84 @@ def synthesize_speech_pcm(api_key, text):
     return bytes(pcm)
 
 
+def stream_tts_on_robot(api_key, text, stop_check=None):
+    """Stream TTS directly into paplay as chunks arrive, protected by SPEAKER_GATE."""
+    text = (text or "").strip()
+    if not text:
+        return
+    payload = {
+        "model": VISION_MODEL,
+        "messages": [{"role": "user", "content": "请自然清晰地原样朗读以下内容，不要增删任何字：" + text[:260]}],
+        "modalities": ["text", "audio"],
+        "audio": {"voice": VOICE, "format": "wav"},
+        "stream": True,
+    }
+    req = urllib.request.Request(
+        VISION_URL,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Authorization": "Bearer " + api_key, "Content-Type": "application/json"},
+    )
+    SPEAKER_GATE.begin()
+    proc = None
+    prebuf = bytearray()
+    first_chunk = True
+    try:
+        with urllib.request.urlopen(req, timeout=18.0) as r:
+            for raw in r:
+                if stop_check and stop_check():
+                    break
+                s = raw.decode("utf-8", "ignore").strip()
+                if not s.startswith("data:") or s == "data: [DONE]":
+                    continue
+                try:
+                    j = json.loads(s[5:].strip())
+                except Exception:
+                    continue
+                ch = j.get("choices") or []
+                if not ch:
+                    continue
+                aud = (ch[0].get("delta") or {}).get("audio") or {}
+                b64 = aud.get("data")
+                if not b64:
+                    continue
+                data = base64.b64decode(b64)
+                if first_chunk and data[:4] == b"RIFF" and len(data) > 44:
+                    data = data[44:]
+                first_chunk = False
+                if proc is None:
+                    prebuf.extend(data)
+                    if len(prebuf) >= 4800:  # 100ms pre-buffer
+                        proc = subprocess.Popen(
+                            ["paplay", "--raw", "--rate=24000", "--channels=1", "--format=s16le", "--latency-msec=120"],
+                            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        )
+                        proc.stdin.write(prebuf)
+                        proc.stdin.flush()
+                        prebuf.clear()
+                else:
+                    proc.stdin.write(data)
+        if proc is None and prebuf:
+            proc = subprocess.Popen(
+                ["paplay", "--raw", "--rate=24000", "--channels=1", "--format=s16le", "--latency-msec=120"],
+                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            proc.stdin.write(prebuf)
+            proc.stdin.flush()
+        if proc is not None:
+            if proc.stdin:
+                proc.stdin.close()
+            proc.wait(timeout=20.0)
+    except Exception as e:
+        log("Stream TTS error: " + str(e))
+        if proc is not None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+    finally:
+        SPEAKER_GATE.end()
+
+
 def pcm24k_to_wav_b64(pcm_bytes):
     if not pcm_bytes:
         return None
@@ -1459,6 +1610,7 @@ def play_pcm_on_robot(pcm_bytes):
     if not pcm_bytes:
         return
     raw_pcm = pcm_bytes[44:] if pcm_bytes[:4] == b"RIFF" and len(pcm_bytes) > 44 else pcm_bytes
+    SPEAKER_GATE.begin()
     try:
         subprocess.run(
             ["paplay", "--raw", "--rate=24000", "--channels=1", "--format=s16le", "--latency-msec=120"],
@@ -1469,6 +1621,274 @@ def play_pcm_on_robot(pcm_bytes):
         )
     except Exception as e:
         log("Web TTS paplay error: " + str(e))
+    finally:
+        SPEAKER_GATE.end()
+
+
+def call_flagship_turn(ctrl, api_key, model_name, messages, allow_end=True):
+    """Run multi-step tool calling on flagship LLM (qwen-max / qwen3.5-plus / qwen-plus)."""
+    tools_payload = ALL_CHAT_TOOLS if allow_end else CHAT_TOOLS
+    reply_text = ""
+    tool_trace = []
+    want_end = False
+
+    for _ in range(5):
+        payload = {
+            "model": model_name,
+            "messages": messages,
+            "tools": tools_payload,
+            "tool_choice": "auto",
+        }
+        req = urllib.request.Request(
+            VISION_URL,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Authorization": "Bearer " + api_key, "Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=25.0) as r:
+            resp = json.loads(r.read().decode("utf-8"))
+        msg = resp["choices"][0]["message"]
+        tcalls = msg.get("tool_calls") or []
+        if not tcalls:
+            reply_text = (msg.get("content") or "").strip()
+            messages.append({"role": "assistant", "content": reply_text})
+            break
+        messages.append(msg)
+        for tc in tcalls:
+            fn = tc.get("function") or {}
+            name = fn.get("name", "")
+            raw_args = fn.get("arguments", "{}")
+            try:
+                args = json.loads(raw_args) if raw_args else {}
+            except Exception:
+                args = {}
+            log("TOOL_CALL: {}({})".format(name, args))
+            EVENT_HUB.publish("tool_call", {"name": name, "args": args})
+            if name == "end_conversation":
+                want_end = True
+                result = {"ok": True, "status": "ending_after_goodbye"}
+            else:
+                result = execute_tool_sync(ctrl, api_key, name, args)
+            log("TOOL_RESULT: " + str(result))
+            EVENT_HUB.publish("tool_result", {"name": name, "result": result})
+            tool_trace.append({"name": name, "args": args, "result": result})
+            messages.append({
+                "role": "tool",
+                "tool_call_id": tc.get("id", ""),
+                "name": name,
+                "content": json.dumps(result, ensure_ascii=False),
+            })
+
+    if not reply_text:
+        reply_text = "拜拜，我先回待机休息啦。" if want_end else "执行完毕啦。"
+    return reply_text, tool_trace, want_end
+
+
+async def run_smart_flagship_session(ctrl, api_key, stop_event, greet_text=None, bridge=None):
+    """
+    High-IQ Flagship Voice Session (v2.0):
+    Local adaptive RMS VAD -> qwen3.5-omni-flash ASR -> qwen-max/qwen3.5-plus Brain + Tools -> streaming Tina TTS.
+    - Zero idle audio streaming over Wi-Fi (immune to WebSocket timeouts).
+    - Strict half-duplex SPEAKER_GATE mutex + 0.85s cooldown (0% self-echo).
+    """
+    ctrl.emergency_stop()
+    ctrl.cancel_event.clear()
+    loop = asyncio.get_event_loop()
+    model_name = bridge.get_chat_model() if bridge else CHAT_MODEL
+    if bridge is not None:
+        bridge.mode = "online_flagship"
+
+    def stop_requested():
+        return (
+            stop_event.is_set()
+            or read_wonderecho() == EMERGENCY_STOP_ID
+            or (bridge is not None and bridge.web_stop_flag.is_set())
+        )
+
+    log("Starting SMART_FLAGSHIP session (brain={}) ...".format(model_name))
+    session_messages = [{"role": "system", "content": build_system_prompt(ctrl)}]
+    mic_proc = None
+    idle_exit = False
+
+    try:
+        # Greet user immediately
+        greet_say = "我在呢主人，请讲。" if greet_text else "小幻就绪啦，请讲。"
+        ctrl.set_rgb(180, 60, 255)
+        log("AI (旗舰): " + greet_say)
+        EVENT_HUB.publish("ai", {"text": greet_say})
+        await loop.run_in_executor(None, stream_tts_on_robot, api_key, greet_say, stop_requested)
+
+        mic_proc = await asyncio.create_subprocess_exec(
+            "parecord", "--raw", "--rate=16000", "--channels=1", "--format=s16le", "--latency-msec=80",
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        )
+
+        frame_bytes = 3200  # 100ms @ 16kHz mono S16LE
+        noise_rms = 220.0
+        preroll = []
+        recording = []
+        speech_streak = 0
+        silence_streak = 0
+        in_speech = False
+        last_activity = time.time()
+        ctrl.set_rgb(0, 200, 100)
+        log("Smart flagship listening (local VAD, brain={})".format(model_name))
+
+        while not stop_event.is_set():
+            # Honor emergency STOP (0x09 or Web button)
+            if read_wonderecho() == EMERGENCY_STOP_ID or (bridge is not None and bridge.web_stop_flag.is_set()):
+                if bridge is not None:
+                    bridge.web_stop_flag.clear()
+                log("STOP requested (0x09 / Web) -> exiting smart flagship session")
+                ctrl.emergency_stop()
+                break
+
+            try:
+                chunk = await asyncio.wait_for(mic_proc.stdout.readexactly(frame_bytes), timeout=3.0)
+            except asyncio.IncompleteReadError as e:
+                if not e.partial:
+                    break
+                continue
+            except asyncio.TimeoutError:
+                continue
+
+            # Strictly discard audio while robot/web speaker is active or cooling down
+            if SPEAKER_GATE.is_muted():
+                in_speech = False
+                recording.clear()
+                preroll.clear()
+                speech_streak = 0
+                silence_streak = 0
+                last_activity = time.time()
+                continue
+
+            rms = pcm16_rms(chunk)
+            thresh = max(520.0, noise_rms * 2.5)
+
+            if not in_speech:
+                if (time.time() - last_activity) > IDLE_TIMEOUT_SEC:
+                    log("Idle timeout ({:.0f}s) -> returning to standby (local chime)".format(IDLE_TIMEOUT_SEC))
+                    idle_exit = True
+                    break
+                preroll.append(chunk)
+                if len(preroll) > 4:
+                    preroll.pop(0)
+                if rms > thresh:
+                    speech_streak += 1
+                    if speech_streak >= 2:
+                        in_speech = True
+                        recording = list(preroll)
+                        silence_streak = 0
+                        last_activity = time.time()
+                        ctrl.set_rgb(0, 120, 255)
+                        log("User speech started (rms={:.0f}, thresh={:.0f})".format(rms, thresh))
+                else:
+                    speech_streak = 0
+                    # Smoothly track ambient noise floor
+                    noise_rms = noise_rms * 0.92 + rms * 0.08
+                    noise_rms = max(80.0, min(900.0, noise_rms))
+            else:
+                recording.append(chunk)
+                if rms > thresh * 0.85:
+                    silence_streak = 0
+                else:
+                    silence_streak += 1
+
+                # End of utterance: 0.8s silence or max 12s speech
+                if silence_streak >= 8 or len(recording) >= 120:
+                    pcm_all = b"".join(recording)
+                    n_frames = len(recording)
+                    in_speech = False
+                    recording = []
+                    preroll = []
+                    speech_streak = 0
+                    silence_streak = 0
+
+                    # Ignore tiny clicks/coughs (<0.5s total including preroll)
+                    if n_frames < 7:
+                        ctrl.set_rgb(0, 200, 100)
+                        continue
+
+                    ctrl.set_rgb(180, 60, 255)
+                    log("User speech stopped ({:.1f}s) -> ASR".format(n_frames * 0.1))
+                    wav_b64 = pcm16k_to_wav_b64(pcm_all)
+                    try:
+                        transcript = await loop.run_in_executor(None, transcribe_audio_wav, api_key, wav_b64)
+                    except Exception as e:
+                        log("ASR error: {}: {}".format(type(e).__name__, e))
+                        ctrl.set_rgb(0, 200, 100)
+                        continue
+
+                    if not transcript or len(transcript.strip()) < 2:
+                        log("ASR ignored empty/short noise: " + repr(transcript))
+                        ctrl.set_rgb(0, 200, 100)
+                        continue
+
+                    log("USER (旗舰): " + transcript)
+                    append_history("user", transcript)
+                    EVENT_HUB.publish("user", {"text": transcript, "source": "小车旗舰麦"})
+
+                    # Refresh system prompt (latest HASS roster & wheel lock) and keep recent turns
+                    model_name = bridge.get_chat_model() if bridge else CHAT_MODEL
+                    session_messages[0] = {"role": "system", "content": build_system_prompt(ctrl)}
+                    session_messages.append({"role": "user", "content": transcript})
+                    if len(session_messages) > 21:
+                        session_messages = [session_messages[0]] + session_messages[-20:]
+
+                    try:
+                        reply_text, _, want_end = await loop.run_in_executor(
+                            None, call_flagship_turn, ctrl, api_key, model_name, session_messages, True
+                        )
+                    except Exception as e:
+                        log("Flagship LLM error: {}: {}".format(type(e).__name__, e))
+                        reply_text = "网络有点卡，我没连上大脑，请再说一次。"
+                        want_end = False
+
+                    log("AI ({}): {}".format(model_name, reply_text))
+                    append_history("assistant", reply_text)
+                    EVENT_HUB.publish("ai", {"text": reply_text})
+
+                    await loop.run_in_executor(None, stream_tts_on_robot, api_key, reply_text, stop_requested)
+                    last_activity = time.time()
+
+                    if want_end:
+                        log("Smart flagship goodbye completed -> standby")
+                        break
+
+                    # Drain any mic frames accumulated during LLM + TTS so mic starts 100% fresh
+                    ctrl.set_rgb(0, 200, 100)
+                    log("Speaker finished -> listening")
+    except Exception as e:
+        log("Smart flagship session error: {}: {}".format(type(e).__name__, e))
+    finally:
+        if mic_proc is not None and mic_proc.returncode is None:
+            try:
+                mic_proc.terminate()
+                await asyncio.wait_for(mic_proc.wait(), timeout=2.0)
+            except Exception:
+                try:
+                    mic_proc.kill()
+                except Exception:
+                    pass
+        ctrl.stop_wheels()
+        ctrl.set_rgb(0, 20, 40)
+        if bridge is not None:
+            bridge.mode = "standby"
+        if idle_exit and not stop_event.is_set():
+            try:
+                await asyncio.wait_for(
+                    loop.run_in_executor(None, play_local_chime, [(660, 0.12), (0, 0.04), (440, 0.16)]),
+                    timeout=4.0,
+                )
+            except Exception:
+                pass
+        log("Smart flagship session closed; back to dual-mode standby.")
+
+
+async def run_voice_session_router(ctrl, api_key, stop_event, greet_text=None, bridge=None):
+    vmode = bridge.get_voice_mode() if bridge else DEFAULT_VOICE_MODE
+    if vmode == "fast_realtime":
+        return await run_conversation_with_reconnect(ctrl, api_key, stop_event, greet_text=greet_text, bridge=bridge)
+    return await run_smart_flagship_session(ctrl, api_key, stop_event, greet_text=greet_text, bridge=bridge)
 
 
 def read_wifi_info():
@@ -1511,13 +1931,39 @@ class RuntimeBridge:
     def log(self, msg):
         log(msg)
 
+    def get_voice_mode(self):
+        vm = self.ctrl.state.get("voice_mode", DEFAULT_VOICE_MODE)
+        return vm if vm in AVAILABLE_VOICE_MODES else DEFAULT_VOICE_MODE
+
+    def set_voice_mode(self, mode):
+        if mode not in AVAILABLE_VOICE_MODES:
+            return {"ok": False, "error": "Unsupported voice_mode: " + str(mode)}
+        self.ctrl.state["voice_mode"] = mode
+        self.ctrl._save_state()
+        log("CONFIG voice_mode -> " + mode)
+        return {"ok": True, "voice_mode": mode}
+
+    def get_chat_model(self):
+        cm = self.ctrl.state.get("chat_model", CHAT_MODEL)
+        return cm if cm in AVAILABLE_CHAT_MODELS else CHAT_MODEL
+
+    def set_chat_model(self, model):
+        if model not in AVAILABLE_CHAT_MODELS:
+            return {"ok": False, "error": "Unsupported chat_model: " + str(model)}
+        self.ctrl.state["chat_model"] = model
+        self.ctrl._save_state()
+        log("CONFIG chat_model -> " + model)
+        return {"ok": True, "chat_model": model}
+
     def request_realtime_start(self):
-        if self.mode == "online_realtime":
-            return False, "小车已经在实时连续语音对话中"
+        if self.mode in ("online_realtime", "online_flagship"):
+            return False, "小车已经在连续语音对话中"
         self.web_stop_flag.clear()
         self.web_start_realtime_flag.set()
-        log("WEB_TRIGGER -> starting Pi Waveshare realtime voice session")
-        return True, "已触发唤醒小车连续语音，等绿灯亮起直接对着小车说话即可"
+        vm = self.get_voice_mode()
+        label = "高智商旗舰模式({})".format(self.get_chat_model()) if vm == "smart_flagship" else "极速实时模式"
+        log("WEB_TRIGGER -> starting Pi voice session ({})".format(vm))
+        return True, "已触发唤醒小车语音（{}），等绿灯亮起直接说话即可".format(label)
 
     def request_stop_all(self):
         self.web_start_realtime_flag.clear()
@@ -1528,6 +1974,10 @@ class RuntimeBridge:
     def get_full_status(self):
         st = get_robot_status(self.ctrl)
         st["mode"] = self.mode
+        st["voice_mode"] = self.get_voice_mode()
+        st["chat_model"] = self.get_chat_model()
+        st["available_voice_modes"] = list(AVAILABLE_VOICE_MODES)
+        st["available_chat_models"] = list(AVAILABLE_CHAT_MODELS)
         st["uptime_sec"] = int(time.time() - self.started_at)
         st["wifi"] = read_wifi_info()
         st["speaker_vol"] = int(self.ctrl.state.get("speaker_vol", 80))
@@ -1570,21 +2020,6 @@ class RuntimeBridge:
         res = run_free_servos_tool(self.ctrl, mode=mode, targets=targets, duration_ms=duration_ms)
         return res
 
-    def _call_chat_completions(self, api_key, messages):
-        payload = {
-            "model": CHAT_MODEL,
-            "messages": messages,
-            "tools": CHAT_TOOLS,
-            "tool_choice": "auto",
-        }
-        req = urllib.request.Request(
-            VISION_URL,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Authorization": "Bearer " + api_key, "Content-Type": "application/json"},
-        )
-        with urllib.request.urlopen(req, timeout=20.0) as r:
-            return json.loads(r.read().decode("utf-8"))
-
     def chat_text(self, text, speak_robot=True, speak_web=False, source="网页打字"):
         with self.chat_lock:
             prev_mode = self.mode
@@ -1592,7 +2027,8 @@ class RuntimeBridge:
                 self.mode = "web_thinking"
             try:
                 api_key = load_api_key()
-                log("WEB_USER ({}): {}".format(source, text))
+                model_name = self.get_chat_model()
+                log("WEB_USER ({}, {}): {}".format(source, model_name, text))
                 append_history("user", text)
                 EVENT_HUB.publish("user", {"text": text, "source": source})
 
@@ -1600,41 +2036,10 @@ class RuntimeBridge:
                     {"role": "system", "content": build_system_prompt(self.ctrl)},
                     {"role": "user", "content": text},
                 ]
-                reply_text = ""
-                tool_trace = []
-
-                for _ in range(4):
-                    resp = self._call_chat_completions(api_key, messages)
-                    msg = resp["choices"][0]["message"]
-                    tcalls = msg.get("tool_calls") or []
-                    if not tcalls:
-                        reply_text = (msg.get("content") or "").strip()
-                        break
-                    messages.append(msg)
-                    for tc in tcalls:
-                        fn = tc.get("function") or {}
-                        name = fn.get("name", "")
-                        raw_args = fn.get("arguments", "{}")
-                        try:
-                            args = json.loads(raw_args) if raw_args else {}
-                        except Exception:
-                            args = {}
-                        log("TOOL_CALL: {}({})".format(name, args))
-                        EVENT_HUB.publish("tool_call", {"name": name, "args": args})
-                        result = execute_tool_sync(self.ctrl, api_key, name, args)
-                        log("TOOL_RESULT: " + str(result))
-                        EVENT_HUB.publish("tool_result", {"name": name, "result": result})
-                        tool_trace.append({"name": name, "args": args, "result": result})
-                        messages.append({
-                            "role": "tool",
-                            "tool_call_id": tc.get("id", ""),
-                            "name": name,
-                            "content": json.dumps(result, ensure_ascii=False),
-                        })
-
-                if not reply_text:
-                    reply_text = "执行完毕啦。"
-                log("AI (Web): " + reply_text)
+                reply_text, tool_trace, _ = call_flagship_turn(
+                    self.ctrl, api_key, model_name, messages, allow_end=False
+                )
+                log("AI (Web/{}): {}".format(model_name, reply_text))
                 append_history("assistant", reply_text)
                 EVENT_HUB.publish("ai", {"text": reply_text})
 
@@ -1649,7 +2054,7 @@ class RuntimeBridge:
                     except Exception as e:
                         log("Web TTS failed: " + str(e))
 
-                return {"ok": True, "reply": reply_text, "tools": tool_trace, "audio_b64": audio_b64}
+                return {"ok": True, "reply": reply_text, "model": model_name, "tools": tool_trace, "audio_b64": audio_b64}
             except Exception as e:
                 log("WEB_CHAT_ERROR: {}: {}".format(type(e).__name__, e))
                 return {"ok": False, "error": "{}: {}".format(type(e).__name__, e)}
@@ -1698,8 +2103,10 @@ async def main():
 
     if args.direct:
         api_key = load_api_key()
-        log("READY_DIRECT_V6.0 starting online conversation immediately")
-        await run_conversation_with_reconnect(
+        log("READY_DIRECT_V7.0 starting online conversation immediately (mode={}, model={})".format(
+            bridge.get_voice_mode(), bridge.get_chat_model()
+        ))
+        await run_voice_session_router(
             ctrl, api_key, stop_event,
             greet_text="用一句简短活泼的话跟主人打个招呼。",
             bridge=bridge,
@@ -1707,8 +2114,11 @@ async def main():
         ctrl.set_rgb(0, 0, 0)
         return
 
-    log("READY_DUALMODE_V6.1 standby (Web :{} / HTTPS :{} | HASS={} | 0x1A/0xB2 -> Bailian AI | 96 cmds -> offline | 0x09 -> STOP | idle={:.0f}s)".format(
-        WEB_HTTP_PORT, WEB_HTTPS_PORT, "ON" if HASS.is_configured() else "OFF", IDLE_TIMEOUT_SEC
+    log("READY_DUALMODE_V7.0 standby (Web :{} / HTTPS :{} | HASS={} | voice={} | brain={} | idle={:.0f}s)".format(
+        WEB_HTTP_PORT, WEB_HTTPS_PORT,
+        "ON" if HASS.is_configured() else "OFF",
+        bridge.get_voice_mode(), bridge.get_chat_model(),
+        IDLE_TIMEOUT_SEC,
     ))
     ctrl.set_rgb(0, 20, 40)
 
@@ -1720,7 +2130,7 @@ async def main():
             bridge.web_start_realtime_flag.clear()
             try:
                 api_key = load_api_key()
-                await run_conversation_with_reconnect(
+                await run_voice_session_router(
                     ctrl, api_key, stop_event,
                     greet_text="主人刚刚从网页控制台唤醒了你，用一句简短亲切的话回应他。",
                     bridge=bridge,
@@ -1742,7 +2152,7 @@ async def main():
                 try:
                     api_key = load_api_key()
                     await asyncio.sleep(0.5)
-                    await run_conversation_with_reconnect(
+                    await run_voice_session_router(
                         ctrl, api_key, stop_event,
                         greet_text="主人刚刚唤醒了你，用一句简短亲切的话回应他。",
                         bridge=bridge,

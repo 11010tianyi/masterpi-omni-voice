@@ -164,6 +164,30 @@ def create_app(bridge):
     def status():
         return jsonify(bridge.get_full_status())
 
+    @app.route("/api/settings", methods=["GET", "POST"])
+    def settings_api():
+        if request.method == "GET":
+            return jsonify({
+                "ok": True,
+                "voice_mode": bridge.get_voice_mode(),
+                "chat_model": bridge.get_chat_model(),
+            })
+        body = request.get_json(silent=True) or {}
+        out = {"ok": True}
+        if "voice_mode" in body:
+            r1 = bridge.set_voice_mode(body["voice_mode"])
+            if not r1.get("ok"):
+                return jsonify(r1), 400
+            out["voice_mode"] = r1["voice_mode"]
+        if "chat_model" in body:
+            r2 = bridge.set_chat_model(body["chat_model"])
+            if not r2.get("ok"):
+                return jsonify(r2), 400
+            out["chat_model"] = r2["chat_model"]
+        out.setdefault("voice_mode", bridge.get_voice_mode())
+        out.setdefault("chat_model", bridge.get_chat_model())
+        return jsonify(out)
+
     @app.route("/api/events")
     def events():
         q = bridge.event_hub.subscribe()

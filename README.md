@@ -98,10 +98,10 @@ MASTERPI_HOST=pi@192.168.31.210 ./scripts/install_service.sh
 ```text
 masterpi-omni-voice/
 ├── src/
-│   ├── assistant.py           # v6.1 双模式主程序（路由 + 百炼实时语音 + 网页控制台 + HASS 智能家居工具）
-│   ├── hass_client.py         # Home Assistant REST 客户端（设备查询/中文模糊控制/摄像头抓拍与流代理）
-│   ├── web_console.py         # MasterPi Omni-Console 后端（HTTP :8090 / HTTPS :8443、多摄像头代理、HASS API、SSE）
-│   ├── web_ui.html            # 零外部依赖深色控制台前端（多摄像头 HUD + 打字/语音测 AI + HASS 家居 + 100条离线口令 + 日志）
+│   ├── assistant.py           # v7.0 双模式主程序（双脑旗舰/实时语音引擎 + SPEAKER_GATE 防回声 + HASS 工具 + 记忆）
+│   ├── hass_client.py         # Home Assistant REST 客户端（同音/多实体容错匹配 + 摄像头抓拍/流代理 + 提示词注入）
+│   ├── web_console.py         # MasterPi Omni-Console 后端（HTTP :8090 / HTTPS :8443、模式/模型切换、HASS API、SSE）
+│   ├── web_ui.html            # 零外部依赖深色控制台前端（多摄像头 HUD + 双脑切换 + 打字/语音测 AI + HASS + 离线口令）
 │   └── offline_commands.py    # 全部 100 条 WonderEcho 离线命令词引擎（含完整 6 幕 2 分钟独舞）
 ├── scripts/
 │   ├── deploy.sh              # 一键同步部署与重启脚本
