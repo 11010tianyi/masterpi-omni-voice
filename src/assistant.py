@@ -1963,6 +1963,7 @@ def call_flagship_turn(ctrl, api_key, model_id, messages, allow_end=True, on_sen
 
         content_parts = []
         tc_map = {}
+        tc_order = []
         clause_buf = ""
         saw_tool = False
 
@@ -1977,23 +1978,29 @@ def call_flagship_turn(ctrl, api_key, model_id, messages, allow_end=True, on_sen
             tcs_delta = delta.get("tool_calls") or []
             if tcs_delta:
                 saw_tool = True
-                for tc in tcs_delta:
-                    idx = tc.get("index", 0)
-                    if idx not in tc_map:
-                        tc_map[idx] = {
-                            "id": tc.get("id") or "call_{}".format(idx),
+                for pos, tc in enumerate(tcs_delta):
+                    if tc.get("index") is not None:
+                        key = ("idx", tc["index"])
+                    elif tc.get("id"):
+                        key = ("id", tc["id"])
+                    else:
+                        key = ("pos", pos)
+                    if key not in tc_map:
+                        tc_order.append(key)
+                        tc_map[key] = {
+                            "id": tc.get("id") or "call_{}".format(len(tc_order) - 1),
                             "type": tc.get("type") or "function",
                             "function": {"name": "", "arguments": ""},
                         }
                     if tc.get("id"):
-                        tc_map[idx]["id"] = tc["id"]
+                        tc_map[key]["id"] = tc["id"]
                     if tc.get("extra_content"):
-                        tc_map[idx]["extra_content"] = tc["extra_content"]
+                        tc_map[key]["extra_content"] = tc["extra_content"]
                     fn = tc.get("function") or {}
                     if fn.get("name"):
-                        tc_map[idx]["function"]["name"] += fn["name"]
+                        tc_map[key]["function"]["name"] += fn["name"]
                     if fn.get("arguments"):
-                        tc_map[idx]["function"]["arguments"] += fn["arguments"]
+                        tc_map[key]["function"]["arguments"] += fn["arguments"]
 
             c = delta.get("content")
             if c:
@@ -2005,7 +2012,7 @@ def call_flagship_turn(ctrl, api_key, model_id, messages, allow_end=True, on_sen
                         on_sentence(piece)
                         emitted_any = True
 
-        tcalls = [tc_map[k] for k in sorted(tc_map.keys()) if tc_map[k]["function"]["name"]]
+        tcalls = [tc_map[k] for k in tc_order if tc_map[k]["function"]["name"]]
         full_content = "".join(content_parts).strip()
 
         if not tcalls:
