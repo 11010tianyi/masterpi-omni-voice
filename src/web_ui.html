@@ -453,8 +453,10 @@
       <div class="chat-toolbar">
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
           <select id="selVoiceMode" onchange="saveAiSettings()" style="background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:3px 7px;font-size:12px">
-            <option value="smart_flagship">🧠 高智商旗舰语音（默认）</option>
-            <option value="fast_realtime">⚡ 极速实时语音（低延迟）</option>
+            <option value="smart_flagship">🧠 多脑旗舰语音（百炼/Gemini 任选）</option>
+            <option value="gemini_live_4">🚀 Google 隧道实时 · gemini-4-live</option>
+            <option value="gemini_live_38">⚡ Google 隧道实时 · gemini-3.8-live</option>
+            <option value="fast_realtime">⚡ 阿里百炼直连实时 · qwen3.8-omni</option>
           </select>
           <select id="selChatModel" onchange="saveAiSettings()" style="background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:3px 7px;font-size:12px">
             <optgroup label="阿里百炼 · 直连">
@@ -463,10 +465,13 @@
               <option value="bailian:qwen-plus">百炼直连 · qwen-plus（均衡）</option>
             </optgroup>
             <optgroup label="Google AI Studio · 阿里云隧道">
-              <option value="gemini:gemini-3.5-flash">Google 隧道 · gemini-3.5-flash（高速 ~0.9s）</option>
-              <option value="gemini:gemini-3.5-flash-lite">Google 隧道 · gemini-3.5-flash-lite（极速 ~0.8s）</option>
-              <option value="gemini:gemini-3.8-flash">Google 隧道 · gemini-3.8-flash（强推理均衡）</option>
-              <option value="gemini:gemini-3.1-pro-preview">Google 隧道 · gemini-3.1-pro-preview（顶级推理）</option>
+              <option value="gemini:gemini-4-helium">Google 隧道 · gemini-4-helium（4代轻量 ~1.5s）</option>
+              <option value="gemini:gemini-4-hydrogen">Google 隧道 · gemini-4-hydrogen（4代均衡 ~3.0s）</option>
+              <option value="gemini:gemini-4-neon">Google 隧道 · gemini-4-neon（4代旗舰推理 ~4.8s）</option>
+              <option value="gemini:gemini-3.5-flash">Google 隧道 · gemini-3.5-flash（3.5高速 ~0.9s）</option>
+              <option value="gemini:gemini-3.5-flash-lite">Google 隧道 · gemini-3.5-flash-lite（3.5极速 ~0.8s）</option>
+              <option value="gemini:gemini-3.8-flash">Google 隧道 · gemini-3.8-flash（3.8强推理均衡）</option>
+              <option value="gemini:gemini-3.1-pro-preview">Google 隧道 · gemini-3.1-pro-preview（3.1 Pro 深度）</option>
             </optgroup>
           </select>
           <label class="chk"><input type="checkbox" id="chkSpeakRobot" checked /> 🔊 小车播报</label>
@@ -999,14 +1004,17 @@ async function toggleWebMic() {
 }
 
 async function saveAiSettings() {
-  const voice_mode = document.getElementById('selVoiceMode').value;
-  const chat_model = document.getElementById('selChatModel').value;
+  const vmSel = document.getElementById('selVoiceMode');
+  const cmSel = document.getElementById('selChatModel');
+  const voice_mode = vmSel.value;
+  const chat_model = cmSel.value;
   const res = await apiJson('/api/settings', {
     method: 'POST',
     body: JSON.stringify({ voice_mode, chat_model })
   });
   if (res.ok) {
-    toast(`已切换：${voice_mode === 'smart_flagship' ? '高智商旗舰语音' : '极速实时语音'} · 大脑 ${chat_model}`);
+    const vmText = vmSel.options[vmSel.selectedIndex] ? vmSel.options[vmSel.selectedIndex].text : voice_mode;
+    toast(`已切换：${vmText} · 大脑 ${chat_model}`);
   } else {
     toast('切换失败: ' + (res.error || ''));
   }
@@ -1051,8 +1059,9 @@ async function pollStatus() {
 
     const modeMap = {
       standby: ['待机就绪', 'ok'],
-      online_flagship: ['旗舰高智商语音中 (' + (s.chat_model || 'qwen-max') + ')', 'ai'],
-      online_realtime: ['极速实时语音中', 'ai'],
+      online_flagship: ['多脑旗舰语音中 (' + (s.chat_model || 'bailian:qwen-max') + ')', 'ai'],
+      online_gemini_live: ['Google Live 实时语音中 (' + (s.voice_mode || 'gemini_live_4') + ')', 'ai'],
+      online_realtime: ['阿里极速实时语音中', 'ai'],
       web_thinking: ['网页 AI 处理中', 'ai'],
       offline_action: ['离线动作执行中', 'warn'],
     };

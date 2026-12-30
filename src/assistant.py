@@ -1,12 +1,15 @@
 #!/usr/bin/python3
 # -*- coding: utf-8 -*-
 """
-MasterPi Dual-Mode Offline + Multi-Provider Dual-Brain AI Assistant + Omni-Console + HASS (v7.1 / Manual v2.1)
-Dual-Brain Online Voice Modes (switchable live via Web Console & persisted in state.json):
+MasterPi Dual-Mode Offline + Multi-Provider Dual-Brain & Live AI Assistant + Omni-Console + HASS (v7.2 / Manual v2.2)
+Online Voice Modes (switchable live via Web Console & persisted in state.json):
   - smart_flagship (default): Local adaptive RMS VAD (0.5s tail) -> Keep-Alive ASR -> Streaming Multi-Provider LLM
-    (Alibaba Bailian Direct: qwen-max / qwen3.5-plus / qwen-plus | Google AI Studio via Aliyun Tunnel: gemini-3.5-flash /
-    gemini-3.5-flash-lite / gemini-3.8-flash / gemini-3.1-pro-preview) -> Early Sentence-Chunked Streaming Tina TTS.
-  - fast_realtime: Ultra-low-latency qwen3.8-omni-flash-realtime WebSocket with global echo-mute mutex & auto-reconnect.
+    (Alibaba Bailian Direct: qwen-max / qwen3.5-plus / qwen-plus | Google AI Studio via Aliyun Tunnel: gemini-4-helium /
+    gemini-4-hydrogen / gemini-4-neon / gemini-3.5-flash / gemini-3.5-flash-lite / gemini-3.8-flash / gemini-3.1-pro-preview)
+    -> Early Sentence-Chunked Streaming Tina TTS.
+  - gemini_live_4 / gemini_live_38: End-to-end Google Live WebSocket (gemini-4-live / gemini-3.8-live) via Aliyun tunnel
+    (16kHz PCM -> 24kHz native voice + all 13 tools + half-duplex SPEAKER_GATE anti-echo + auto-reconnect).
+  - fast_realtime: Alibaba Bailian direct qwen3.8-omni-flash-realtime WebSocket with global echo-mute mutex & auto-reconnect.
 """
 import argparse
 import asyncio
@@ -58,10 +61,13 @@ CHAT_MODEL_CATALOG = [
     {"id": "bailian:qwen-max", "provider": "bailian", "model": "qwen-max", "access": "阿里百炼 · 直连", "label": "qwen-max（旗舰·快）"},
     {"id": "bailian:qwen3.5-plus", "provider": "bailian", "model": "qwen3.5-plus", "access": "阿里百炼 · 直连", "label": "qwen3.5-plus（深度）"},
     {"id": "bailian:qwen-plus", "provider": "bailian", "model": "qwen-plus", "access": "阿里百炼 · 直连", "label": "qwen-plus（均衡）"},
-    {"id": "gemini:gemini-3.5-flash", "provider": "gemini", "model": "gemini-3.5-flash", "effort": "minimal", "access": "Google AI Studio · 阿里云隧道", "label": "gemini-3.5-flash（高速旗舰 ~0.9s）"},
-    {"id": "gemini:gemini-3.5-flash-lite", "provider": "gemini", "model": "gemini-3.5-flash-lite", "effort": "minimal", "access": "Google AI Studio · 阿里云隧道", "label": "gemini-3.5-flash-lite（超轻极速 ~0.8s）"},
-    {"id": "gemini:gemini-3.8-flash", "provider": "gemini", "model": "gemini-3.8-flash", "effort": "low", "access": "Google AI Studio · 阿里云隧道", "label": "gemini-3.8-flash（强推理均衡）"},
-    {"id": "gemini:gemini-3.1-pro-preview", "provider": "gemini", "model": "gemini-3.1-pro-preview", "effort": "low", "access": "Google AI Studio · 阿里云隧道", "label": "gemini-3.1-pro-preview（顶级推理）"},
+    {"id": "gemini:gemini-4-helium", "provider": "gemini", "model": "gemini-4-helium", "effort": "minimal", "access": "Google AI Studio · 阿里云隧道", "label": "gemini-4-helium（4代轻量高速 ~1.5s）"},
+    {"id": "gemini:gemini-4-hydrogen", "provider": "gemini", "model": "gemini-4-hydrogen", "effort": "low", "access": "Google AI Studio · 阿里云隧道", "label": "gemini-4-hydrogen（4代均衡 ~3.0s）"},
+    {"id": "gemini:gemini-4-neon", "provider": "gemini", "model": "gemini-4-neon", "effort": "low", "access": "Google AI Studio · 阿里云隧道", "label": "gemini-4-neon（4代顶级推理 ~4.8s）"},
+    {"id": "gemini:gemini-3.5-flash", "provider": "gemini", "model": "gemini-3.5-flash", "effort": "minimal", "access": "Google AI Studio · 阿里云隧道", "label": "gemini-3.5-flash（3.5高速 ~0.9s）"},
+    {"id": "gemini:gemini-3.5-flash-lite", "provider": "gemini", "model": "gemini-3.5-flash-lite", "effort": "minimal", "access": "Google AI Studio · 阿里云隧道", "label": "gemini-3.5-flash-lite（3.5极速 ~0.8s）"},
+    {"id": "gemini:gemini-3.8-flash", "provider": "gemini", "model": "gemini-3.8-flash", "effort": "low", "access": "Google AI Studio · 阿里云隧道", "label": "gemini-3.8-flash（3.8强推理均衡）"},
+    {"id": "gemini:gemini-3.1-pro-preview", "provider": "gemini", "model": "gemini-3.1-pro-preview", "effort": "low", "access": "Google AI Studio · 阿里云隧道", "label": "gemini-3.1-pro-preview（3.1 Pro 深度）"},
 ]
 CHAT_MODEL_MAP = {item["id"]: item for item in CHAT_MODEL_CATALOG}
 AVAILABLE_CHAT_MODELS = tuple(item["id"] for item in CHAT_MODEL_CATALOG)
@@ -70,7 +76,12 @@ LEGACY_MODEL_ALIASES = {
     "qwen3.5-plus": "bailian:qwen3.5-plus",
     "qwen-plus": "bailian:qwen-plus",
 }
-AVAILABLE_VOICE_MODES = ("smart_flagship", "fast_realtime")
+AVAILABLE_VOICE_MODES = ("smart_flagship", "gemini_live_4", "gemini_live_38", "fast_realtime")
+GEMINI_LIVE_MODE_MODELS = {
+    "gemini_live_4": "gemini-4-live",
+    "gemini_live_38": "gemini-3.8-live",
+}
+GEMINI_LIVE_VOICE = os.environ.get("GEMINI_LIVE_VOICE", "Aoede")
 DEFAULT_VOICE_MODE = "smart_flagship"
 DASHSCOPE_HOST = "dashscope.aliyuncs.com"
 DASHSCOPE_CHAT_PATH = "/compatible-mode/v1/chat/completions"
@@ -2275,10 +2286,495 @@ async def run_smart_flagship_session(ctrl, api_key, stop_event, greet_text=None,
         log("Smart flagship session closed; back to dual-mode standby.")
 
 
+def _to_gemini_live_schema(obj):
+    """Convert OpenAI JSON Schema to Gemini BidiGenerateContent Protobuf Schema (enum only on STRING)."""
+    if not isinstance(obj, dict):
+        return obj
+    out = {}
+    tval = str(obj.get("type", "")).upper()
+    for k, v in obj.items():
+        if k == "type" and isinstance(v, str):
+            out[k] = v.upper()
+        elif k == "enum":
+            if tval == "STRING":
+                out[k] = [str(x) for x in v]
+            else:
+                desc = out.get("description", obj.get("description", ""))
+                out["description"] = (desc + " 可选值: " + ",".join(str(x) for x in v)).strip()
+        elif k == "properties" and isinstance(v, dict):
+            out[k] = {pk: _to_gemini_live_schema(pv) for pk, pv in v.items()}
+        elif k == "items" and isinstance(v, dict):
+            out[k] = _to_gemini_live_schema(v)
+        else:
+            out[k] = v
+    return out
+
+
+def build_gemini_live_tools():
+    decls = []
+    for t in TOOLS:
+        params = _to_gemini_live_schema(t.get("parameters") or {"type": "object", "properties": {}})
+        d = {"name": t["name"], "description": t["description"]}
+        if params.get("properties"):
+            d["parameters"] = params
+        decls.append(d)
+    return [{"functionDeclarations": decls}]
+
+
+async def run_gemini_live_session(ctrl, dashscope_key, live_model, stop_event, greet_text=None, bridge=None):
+    """
+    End-to-end Google Gemini Live WebSocket Session (gemini-4-live / gemini-3.8-live) via Aliyun SSH tunnel.
+    - 16kHz PCM mic -> BidiGenerateContent WebSocket -> 24kHz native audio + all 13 robot/vision/HASS tools.
+    - Strict half-duplex anti-echo (SPEAKER_GATE + SmoothAudioPlayer drain + 0.85s cooldown).
+    """
+    ctrl.emergency_stop()
+    ctrl.cancel_event.clear()
+    gcfg = load_gemini_config()
+    gkey = gcfg.get("api_key", "")
+    if not gkey:
+        log("GEMINI_LIVE error: GEMINI_API_KEY missing in " + ENV_PATH)
+        return "network_error"
+
+    if bridge is not None:
+        bridge.mode = "online_gemini_live"
+
+    url = (
+        "wss://{}/ws/google.ai.generativelanguage.v1beta."
+        "GenerativeService.BidiGenerateContent?key={}"
+    ).format(GEMINI_TARGET_HOST, gkey)
+
+    state = {
+        "is_speaking": False,
+        "in_tool": False,
+        "pending_tool_reply": False,
+        "mute_until": 0.0,
+        "last_activity": time.time(),
+        "want_end": False,
+        "goodbye_deadline": 0.0,
+        "force_exit": False,
+        "idle_exit": False,
+        "exit_reason": None,
+        "got_audio_in_turn": False,
+        "user_tr_buf": [],
+        "ai_tr_buf": [],
+    }
+    loop = asyncio.get_event_loop()
+    playback_done_ev = asyncio.Event()
+    playback_done_ev.set()
+
+    def flush_user_transcript():
+        if state["user_tr_buf"]:
+            tr = "".join(state["user_tr_buf"]).strip()
+            state["user_tr_buf"].clear()
+            if tr:
+                log("USER (Gemini Live): " + tr)
+                append_history("user", tr)
+                EVENT_HUB.publish("user", {"text": tr, "source": "小车 Gemini Live 麦"})
+
+    def flush_ai_transcript():
+        if state["ai_tr_buf"]:
+            tr = "".join(state["ai_tr_buf"]).strip()
+            state["ai_tr_buf"].clear()
+            if tr:
+                log("AI ({}): {}".format(live_model, tr))
+                append_history("assistant", tr)
+                EVENT_HUB.publish("ai", {"text": tr})
+
+    def on_utterance_done():
+        state["mute_until"] = time.time() + ECHO_COOLDOWN_SEC
+        state["is_speaking"] = False
+        state["last_activity"] = time.time()
+        playback_done_ev.set()
+        if not state["want_end"] and not state["force_exit"]:
+            ctrl.set_rgb(0, 200, 100)
+        log("Speaker finished -> listening (Gemini Live)")
+
+    player = SmoothAudioPlayer(loop, on_utterance_done)
+    mic_proc = None
+    ws = None
+    raw_sock = None
+
+    log("Connecting to Google Live ({}) via tunnel {}:{} ...".format(
+        live_model, gcfg["tunnel_host"], gcfg["tunnel_port"]
+    ))
+    ctrl.set_rgb(0, 200, 100)
+
+    try:
+        raw_sock = await loop.run_in_executor(
+            None, socket.create_connection, (gcfg["tunnel_host"], gcfg["tunnel_port"]), WS_OPEN_TIMEOUT_SEC
+        )
+        try:
+            raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except Exception:
+            pass
+        ssl_ctx = ssl.create_default_context()
+        ws = await asyncio.wait_for(
+            websockets.connect(
+                url,
+                sock=raw_sock,
+                server_hostname=GEMINI_TARGET_HOST,
+                ssl=ssl_ctx,
+                open_timeout=WS_OPEN_TIMEOUT_SEC,
+                close_timeout=WS_CLOSE_TIMEOUT_SEC,
+                ping_interval=20,
+                ping_timeout=20,
+                max_size=4 * 1024 * 1024,
+            ),
+            timeout=WS_OPEN_TIMEOUT_SEC + 5.0,
+        )
+        raw_sock = None  # Owned by ws now
+
+        setup_msg = {
+            "setup": {
+                "model": "models/" + live_model,
+                "generationConfig": {
+                    "responseModalities": ["AUDIO"],
+                    "speechConfig": {
+                        "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": GEMINI_LIVE_VOICE}}
+                    },
+                },
+                "systemInstruction": {"parts": [{"text": build_system_prompt(ctrl)}]},
+                "inputAudioTranscription": {},
+                "outputAudioTranscription": {},
+                "tools": build_gemini_live_tools(),
+            }
+        }
+        await asyncio.wait_for(ws.send(json.dumps(setup_msg)), timeout=WS_SEND_TIMEOUT_SEC)
+        first = json.loads(await asyncio.wait_for(ws.recv(), timeout=WS_HANDSHAKE_TIMEOUT_SEC))
+        log("Gemini Live configured ({}): {}".format(live_model, list(first.keys())))
+
+        mic_proc = await asyncio.create_subprocess_exec(
+            "parecord", "--raw", "--rate=16000", "--channels=1", "--format=s16le", "--latency-msec=120",
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        )
+
+        async def safe_send(obj):
+            try:
+                await asyncio.wait_for(ws.send(json.dumps(obj)), timeout=WS_SEND_TIMEOUT_SEC)
+                return True
+            except Exception as e:
+                log("Gemini Live WS send ended: {}: {}".format(type(e).__name__, e))
+                if state["exit_reason"] is None:
+                    state["exit_reason"] = "network_error"
+                state["force_exit"] = True
+                return False
+
+        if greet_text:
+            state["is_speaking"] = True
+            state["got_audio_in_turn"] = False
+            state["last_activity"] = time.time()
+            playback_done_ev.clear()
+            ctrl.set_rgb(180, 60, 255)
+            await safe_send({
+                "clientContent": {
+                    "turns": [{"role": "user", "parts": [{"text": greet_text}]}],
+                    "turnComplete": True,
+                }
+            })
+
+        async def mic_task():
+            chunk_bytes = MIC_CHUNK_BYTES
+            stalled_reads = 0
+            while not stop_event.is_set() and not state["force_exit"]:
+                try:
+                    data = await asyncio.wait_for(mic_proc.stdout.readexactly(chunk_bytes), timeout=MIC_READ_TIMEOUT_SEC)
+                except asyncio.IncompleteReadError as e:
+                    data = e.partial
+                    if not data:
+                        break
+                except asyncio.TimeoutError:
+                    stalled_reads += 1
+                    if stalled_reads >= 3:
+                        log("Mic stream stalled -> exiting Gemini Live")
+                        if state["exit_reason"] is None:
+                            state["exit_reason"] = "network_error"
+                        state["force_exit"] = True
+                        break
+                    continue
+                stalled_reads = 0
+                if not data:
+                    break
+                now = time.time()
+                if (
+                    state["is_speaking"]
+                    or state["in_tool"]
+                    or state["pending_tool_reply"]
+                    or state["want_end"]
+                    or now < state["mute_until"]
+                    or SPEAKER_GATE.is_muted()
+                ):
+                    continue
+                ok = await safe_send({
+                    "realtimeInput": {
+                        "audio": {
+                            "mimeType": "audio/pcm;rate=16000",
+                            "data": base64.b64encode(data).decode("ascii"),
+                        }
+                    }
+                })
+                if not ok:
+                    break
+
+        async def watchdog_task():
+            while not stop_event.is_set() and not state["force_exit"]:
+                await asyncio.sleep(0.4)
+                code = read_wonderecho()
+                if code == EMERGENCY_STOP_ID or (bridge is not None and bridge.web_stop_flag.is_set()):
+                    if bridge is not None:
+                        bridge.web_stop_flag.clear()
+                    log("STOP requested (0x09 / Web) -> emergency stop & standby")
+                    ctrl.emergency_stop()
+                    state["exit_reason"] = "stop"
+                    state["force_exit"] = True
+                    break
+                now = time.time()
+                if state["want_end"] and state["goodbye_deadline"] > 0 and now > state["goodbye_deadline"]:
+                    log("Goodbye wait timeout -> forcing standby")
+                    state["exit_reason"] = "normal"
+                    state["force_exit"] = True
+                    break
+                if state["is_speaking"] and not state["in_tool"] and (now - state["last_activity"]) > SPEAKING_STALL_TIMEOUT_SEC:
+                    log("Gemini Live response stalled ({:.0f}s) -> reconnecting/standby".format(SPEAKING_STALL_TIMEOUT_SEC))
+                    state["exit_reason"] = "network_error"
+                    state["force_exit"] = True
+                    break
+                if not state["is_speaking"] and not state["want_end"] and (now - state["last_activity"]) > IDLE_TIMEOUT_SEC:
+                    log("Idle timeout ({:.0f}s) -> returning to standby (local chime)".format(IDLE_TIMEOUT_SEC))
+                    state["idle_exit"] = True
+                    state["exit_reason"] = "idle"
+                    state["force_exit"] = True
+                    break
+
+        async def recv_task():
+            try:
+                async for raw in ws:
+                    if stop_event.is_set() or state["force_exit"]:
+                        break
+                    ev = json.loads(raw)
+
+                    if "toolCall" in ev:
+                        flush_user_transcript()
+                        fcs = ev["toolCall"].get("functionCalls") or []
+                        if state["got_audio_in_turn"]:
+                            player.end_utterance()
+                            try:
+                                await asyncio.wait_for(playback_done_ev.wait(), timeout=15.0)
+                            except asyncio.TimeoutError:
+                                pass
+                            state["got_audio_in_turn"] = False
+
+                        state["is_speaking"] = True
+                        state["in_tool"] = True
+                        state["pending_tool_reply"] = True
+                        state["last_activity"] = time.time()
+                        ctrl.set_rgb(180, 60, 255)
+                        func_resps = []
+                        try:
+                            for fc in fcs:
+                                name = fc.get("name", "")
+                                call_id = fc.get("id", "")
+                                args = fc.get("args") or {}
+                                log("TOOL_CALL: {}({})".format(name, args))
+                                EVENT_HUB.publish("tool_call", {"name": name, "args": args})
+                                if name == "end_conversation":
+                                    state["want_end"] = True
+                                    state["goodbye_deadline"] = time.time() + GOODBYE_MAX_WAIT_SEC
+                                    result = {"ok": True, "status": "ending_after_goodbye"}
+                                else:
+                                    result = await loop.run_in_executor(
+                                        None, execute_tool_sync, ctrl, dashscope_key, name, args
+                                    )
+                                log("TOOL_RESULT: " + str(result))
+                                EVENT_HUB.publish("tool_result", {"name": name, "result": result})
+                                func_resps.append({
+                                    "id": call_id,
+                                    "name": name,
+                                    "response": {"result": result},
+                                })
+                        finally:
+                            state["in_tool"] = False
+                            state["last_activity"] = time.time()
+
+                        if not await safe_send({"toolResponse": {"functionResponses": func_resps}}):
+                            break
+
+                    if "serverContent" in ev:
+                        sc = ev["serverContent"]
+                        it = sc.get("inputTranscription")
+                        if it and it.get("text"):
+                            state["user_tr_buf"].append(it["text"])
+                            state["last_activity"] = time.time()
+                            if not state["is_speaking"]:
+                                ctrl.set_rgb(0, 120, 255)
+
+                        ot = sc.get("outputTranscription")
+                        if ot and ot.get("text"):
+                            state["ai_tr_buf"].append(ot["text"])
+                            state["last_activity"] = time.time()
+
+                        mt = sc.get("modelTurn") or {}
+                        parts = mt.get("parts") or []
+                        for p in parts:
+                            if "inlineData" in p:
+                                b64 = p["inlineData"].get("data", "")
+                                if b64:
+                                    flush_user_transcript()
+                                    if not state["got_audio_in_turn"]:
+                                        state["is_speaking"] = True
+                                        state["pending_tool_reply"] = False
+                                        state["got_audio_in_turn"] = True
+                                        playback_done_ev.clear()
+                                        ctrl.set_rgb(180, 60, 255)
+                                    state["last_activity"] = time.time()
+                                    player.push(base64.b64decode(b64))
+
+                        if sc.get("turnComplete"):
+                            state["last_activity"] = time.time()
+                            flush_user_transcript()
+                            flush_ai_transcript()
+                            if state["got_audio_in_turn"]:
+                                state["got_audio_in_turn"] = False
+                                state["pending_tool_reply"] = False
+                                player.end_utterance()
+                                if state["want_end"]:
+                                    try:
+                                        await asyncio.wait_for(playback_done_ev.wait(), timeout=GOODBYE_MAX_WAIT_SEC)
+                                    except asyncio.TimeoutError:
+                                        pass
+                                    state["exit_reason"] = "normal"
+                                    break
+                            elif state["pending_tool_reply"] or state["in_tool"]:
+                                # Gemini Live sends an empty turnComplete right alongside toolCall; stay muted for tool answer
+                                pass
+                            elif state["want_end"]:
+                                state["exit_reason"] = "normal"
+                                break
+                            else:
+                                on_utterance_done()
+
+                    if "goAway" in ev:
+                        log("Gemini Live goAway received -> reconnecting")
+                        state["exit_reason"] = "network_error"
+                        state["force_exit"] = True
+                        break
+                else:
+                    if not stop_event.is_set() and not state["want_end"] and not state["force_exit"] and state["exit_reason"] is None:
+                        log("Gemini Live WS closed by server")
+                        state["exit_reason"] = "network_error"
+            except Exception as e:
+                log("Gemini Live recv ended: {}: {}".format(type(e).__name__, e))
+                if state["exit_reason"] is None and not state["want_end"]:
+                    state["exit_reason"] = "network_error"
+
+        tasks = [
+            asyncio.ensure_future(mic_task()),
+            asyncio.ensure_future(recv_task()),
+            asyncio.ensure_future(watchdog_task()),
+        ]
+        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for p in pending:
+            p.cancel()
+        try:
+            await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), timeout=3.0)
+        except asyncio.TimeoutError:
+            log("Gemini Live teardown timeout -> forcing cleanup")
+
+    except Exception as e:
+        log("Gemini Live session error: {}: {}".format(type(e).__name__, e))
+        if state["exit_reason"] is None:
+            state["exit_reason"] = "network_error"
+    finally:
+        await _force_close_ws(ws)
+        if raw_sock is not None:
+            try:
+                raw_sock.close()
+            except Exception:
+                pass
+        player.stop()
+        if mic_proc is not None and mic_proc.returncode is None:
+            try:
+                mic_proc.terminate()
+                await asyncio.wait_for(mic_proc.wait(), timeout=2.0)
+            except Exception:
+                try:
+                    mic_proc.kill()
+                except Exception:
+                    pass
+        ctrl.stop_wheels()
+        ctrl.set_rgb(0, 20, 40)
+        if state["idle_exit"] and not stop_event.is_set():
+            try:
+                await asyncio.wait_for(
+                    loop.run_in_executor(None, play_local_chime, [(660, 0.12), (0, 0.04), (440, 0.16)]),
+                    timeout=4.0,
+                )
+            except Exception:
+                pass
+        reason = state["exit_reason"] or ("stop" if stop_event.is_set() else ("normal" if state["want_end"] else "network_error"))
+        if bridge is not None:
+            bridge.mode = "standby"
+        log("Gemini Live session closed (reason={}).".format(reason))
+    return reason
+
+
+async def run_gemini_live_with_reconnect(ctrl, dashscope_key, live_model, stop_event, greet_text=None, bridge=None):
+    loop = asyncio.get_event_loop()
+    for attempt in range(1 + MAX_RECONNECT_ATTEMPTS):
+        cur_greet = (
+            greet_text if attempt == 0
+            else "网络刚才短暂波动，你已经自动重新连上了。用一句非常简短的话告诉主人你回来了，请继续说。"
+        )
+        reason = await run_gemini_live_session(
+            ctrl, dashscope_key, live_model, stop_event, greet_text=cur_greet, bridge=bridge
+        )
+        if reason in ("normal", "idle", "stop") or stop_event.is_set():
+            log("Back to dual-mode standby (reason={}).".format(reason))
+            return reason
+
+        if attempt < MAX_RECONNECT_ATTEMPTS:
+            log("Gemini Live drop -> auto-reconnecting ({}/{}) ...".format(attempt + 1, MAX_RECONNECT_ATTEMPTS))
+            ctrl.set_rgb(255, 120, 0)
+            try:
+                await asyncio.wait_for(
+                    loop.run_in_executor(None, play_local_chime, [(520, 0.08), (0, 0.04), (720, 0.08)]),
+                    timeout=3.0,
+                )
+            except Exception:
+                pass
+            for _ in range(5):
+                if stop_event.is_set() or read_wonderecho() == EMERGENCY_STOP_ID or (bridge is not None and bridge.web_stop_flag.is_set()):
+                    if bridge is not None:
+                        bridge.web_stop_flag.clear()
+                    ctrl.emergency_stop()
+                    ctrl.set_rgb(0, 20, 40)
+                    log("Gemini Live reconnect cancelled by STOP -> standby.")
+                    return "stop"
+                await asyncio.sleep(0.2)
+        else:
+            log("Gemini Live reconnect failed after {} attempts -> alert & standby.".format(MAX_RECONNECT_ATTEMPTS))
+            try:
+                await asyncio.wait_for(
+                    loop.run_in_executor(
+                        None, play_local_chime,
+                        [(520, 0.10), (0, 0.04), (400, 0.10), (0, 0.04), (300, 0.18)],
+                    ),
+                    timeout=4.0,
+                )
+            except Exception:
+                pass
+            ctrl.flash_rgb(255, 80, 0, times=3)
+            ctrl.set_rgb(0, 20, 40)
+            return "network_error"
+
+
 async def run_voice_session_router(ctrl, api_key, stop_event, greet_text=None, bridge=None):
     vmode = bridge.get_voice_mode() if bridge else DEFAULT_VOICE_MODE
     if vmode == "fast_realtime":
         return await run_conversation_with_reconnect(ctrl, api_key, stop_event, greet_text=greet_text, bridge=bridge)
+    if vmode in GEMINI_LIVE_MODE_MODELS:
+        return await run_gemini_live_with_reconnect(
+            ctrl, api_key, GEMINI_LIVE_MODE_MODELS[vmode], stop_event, greet_text=greet_text, bridge=bridge
+        )
     return await run_smart_flagship_session(ctrl, api_key, stop_event, greet_text=greet_text, bridge=bridge)
 
 
@@ -2347,12 +2843,17 @@ class RuntimeBridge:
         return {"ok": True, "chat_model": norm}
 
     def request_realtime_start(self):
-        if self.mode in ("online_realtime", "online_flagship"):
+        if self.mode in ("online_realtime", "online_flagship", "online_gemini_live"):
             return False, "小车已经在连续语音对话中"
         self.web_stop_flag.clear()
         self.web_start_realtime_flag.set()
         vm = self.get_voice_mode()
-        label = "高智商旗舰模式({})".format(self.get_chat_model()) if vm == "smart_flagship" else "极速实时模式"
+        if vm == "smart_flagship":
+            label = "多脑旗舰模式({})".format(self.get_chat_model())
+        elif vm in GEMINI_LIVE_MODE_MODELS:
+            label = "Google 隧道原生实时({})".format(GEMINI_LIVE_MODE_MODELS[vm])
+        else:
+            label = "阿里百炼直连实时"
         log("WEB_TRIGGER -> starting Pi voice session ({})".format(vm))
         return True, "已触发唤醒小车语音（{}），等绿灯亮起直接说话即可".format(label)
 
@@ -2506,7 +3007,7 @@ async def main():
 
     if args.direct:
         api_key = load_api_key()
-        log("READY_DIRECT_V7.1 starting online conversation immediately (mode={}, model={})".format(
+        log("READY_DIRECT_V7.2 starting online conversation immediately (mode={}, model={})".format(
             bridge.get_voice_mode(), bridge.get_chat_model()
         ))
         await run_voice_session_router(
@@ -2518,7 +3019,7 @@ async def main():
         return
 
     g_ok = bool(load_gemini_config().get("api_key")) and check_gemini_tunnel()
-    log("READY_DUALMODE_V7.1 standby (Web :{} / HTTPS :{} | HASS={} | GeminiTunnel={} | voice={} | brain={} | idle={:.0f}s)".format(
+    log("READY_DUALMODE_V7.2 standby (Web :{} / HTTPS :{} | HASS={} | GeminiTunnel={} | voice={} | brain={} | idle={:.0f}s)".format(
         WEB_HTTP_PORT, WEB_HTTPS_PORT,
         "ON" if HASS.is_configured() else "OFF",
         "ON" if g_ok else "OFF",

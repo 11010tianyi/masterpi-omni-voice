@@ -1,6 +1,6 @@
 # 幻尔 MasterPi AI 语音视觉机械臂小车 · 用户手册
 
-> **当前版本**：`v2.1`（对应主程序 `assistant.py v7.1` 多供应商加速引擎 + `hass_client.py` + `web_console.py` + `offline_commands.py`）  
+> **当前版本**：`v2.2`（对应主程序 `assistant.py v7.2` 多供应商 + Google Live 原生实时语音引擎 + `hass_client.py` + `web_console.py` + `offline_commands.py`）  
 > **最后更新**：2026-12-31  
 > **维护约定**：后续每次新增或调整对话、离线口令、视觉、机械臂、底盘或唤醒功能时，同步迭代本手册与树莓派副本 `/home/pi/masterpi_voice/USER_MANUAL.md`。
 
@@ -43,13 +43,14 @@ flowchart LR
 - 喊完 **“茉莉黑茶”**（回“我在”）后，直接说出 **第 4 节** 中的任意离线口令（如 *“前进”*、*“亮红灯”*、*“招招手”*、*“执行动作一”*、*“执行动作二十一”*），树莓派立刻本地执行，**不消耗任何大模型额度**。
 - 任意动作执行中，喊 **“停下”**（`0x09`）即可毫秒级打断并刹停。
 
-### 2.2 模式二：联网 AI 多供应商双脑连续对话（v2.1 升级）
+### 2.2 模式二：联网 AI 多供应商语音引擎（v2.2 升级）
 1. 喊 **“茉莉黑茶”** → 等回 **“我在”** → 紧接着说 **“你好”**（或备用入口 **“执行动作二十八”**，也可在网页右上角一键触发）。
-2. 支持 **双脑语音引擎 + 多供应商模型热切换**（网页聊天栏顶部随时一键切换并持久化保存在 `state.json`，明确区分直连与隧道接入方式）：
-   - **🧠 高智商旗舰语音（默认，`smart_flagship`）**：本地自适应 RMS VAD 断句（`0.5s` 静默极速触发 + 停口即播 `45ms` 轻快确认音）→ Keep-Alive `qwen3.5-omni-flash` 家庭词强化 ASR → **流式多供应商旗舰大脑** + 工具调用 → **首句抢跑流式 `Tina` TTS**（无需等整段生成完即开播）。可选大脑明确区分接入路径：
+2. 支持 **四档语音引擎 + 10 款多供应商大脑热切换**（网页聊天栏顶部随时一键切换并持久化保存在 `state.json`，明确区分直连与隧道接入方式）：
+   - **🧠 多脑旗舰语音（默认，`smart_flagship`）**：本地自适应 RMS VAD 断句（`0.5s` 静默极速触发 + 停口即播 `45ms` 轻快确认音）→ Keep-Alive `qwen3.5-omni-flash` 家庭词强化 ASR → **流式多供应商旗舰大脑** + 工具调用 → **首句抢跑流式 `Tina` TTS**（无需等整段生成完即开播）。可选大脑明确区分接入路径：
      - **阿里百炼 · 直连**：`bailian:qwen-max`（旗舰·快，默认）、`bailian:qwen3.5-plus`（深度）、`bailian:qwen-plus`（均衡）；
-     - **Google AI Studio · 阿里云隧道**（通过 `masterpi-gemini-tunnel.service` 加密直连，不依赖 Mac）：`gemini:gemini-3.5-flash`（高速旗舰 ~0.9s）、`gemini:gemini-3.5-flash-lite`（超轻极速 ~0.8s）、`gemini:gemini-3.8-flash`（强推理均衡）、`gemini:gemini-3.1-pro-preview`（顶级推理）。
-   - **⚡ 极速实时语音（`fast_realtime`）**：直连 `qwen3.8-omni-flash-realtime` 端到端低延迟 WebSocket（已配全局扬声器静音互斥门控 `SPEAKER_GATE` + `0.85s` 余音冷却）。
+     - **Google AI Studio · 阿里云隧道**（通过 `masterpi-gemini-tunnel.service` 加密直连，不依赖 Mac）：`gemini:gemini-4-helium`（4代轻量高速 ~1.5s）、`gemini:gemini-4-hydrogen`（4代均衡 ~3.0s）、`gemini:gemini-4-neon`（4代顶级推理 ~4.8s）、`gemini:gemini-3.5-flash`（3.5高速 ~0.9s）、`gemini:gemini-3.5-flash-lite`（3.5极速 ~0.8s）、`gemini:gemini-3.8-flash`（3.8强推理均衡）、`gemini:gemini-3.1-pro-preview`（3.1 Pro 深度）。
+   - **🚀 Google 隧道实时 · `gemini-4-live`（`gemini_live_4`） / `gemini-3.8-live`（`gemini_live_38`）**：经阿里云加密隧道直连 Google 原生 `BidiGenerateContent` WebSocket，16kHz 麦直推 + 24kHz 原生语音直出 + 全套 13 项机器人/视觉/HASS 工具调用 + 半双工防回声门控 + 断线自动重连，兼得 4 代智商与 ~1s 级端到端延迟。
+   - **⚡ 阿里百炼直连实时 · `qwen3.8-omni`（`fast_realtime`）**：直连百炼 `qwen3.8-omni-flash-realtime` 端到端低延迟 WebSocket（已配全局扬声器静音互斥门控 `SPEAKER_GATE` + `0.85s` 余音冷却）。
 3. **退出回待机**：说 **“拜拜 / 再见 / 去休息吧”**（说完道别优雅退出），或连续 **90 秒**无人说话（纯本地播放两声轻柔下降休眠提示音，0 网络依赖秒回待机；可通过环境变量 `MASTERPI_IDLE_TIMEOUT_SEC` 调整时长），或喊离线急停 **“停下”**。
 
 ### 2.3 网页控制台（MasterPi Omni-Console · v1.4 新增）
@@ -243,6 +244,7 @@ ssh pi@192.168.31.210 '/sbin/iwconfig wlan0 | grep -iE "Power Management|Signal"
 
 | 版本 | 日期 | 变更摘要 |
 |---|---|---|
+| **v2.2** | 2026-12-31 | 升级至 **`assistant.py v7.2` + `web_ui.html`**（Gemini 4 全系大脑 + Google Live 原生实时语音引擎）：① 在 Google AI Studio 隧道分组下新增 **Gemini 4 系列**大脑：`gemini-4-helium`（`minimal` 档首字 `1.48s`）、`gemini-4-hydrogen`（`low` 档 `3.02s`）、`gemini-4-neon`（`low` 档 `4.78s` 顶级推理）；② 新增 **Google 原生 Live 实时语音引擎**（`gemini_live_4` / `gemini_live_38`，直连 `BidiGenerateContent` WebSocket 走现有阿里云加密隧道 `127.0.0.1:18443`）：自动转换全套 13 项工具为 Gemini Protobuf Schema、16kHz 麦直推 + 24kHz 原生语音直出（含工具调用首帧音频实测 `1.40s`）、完整复用 `SPEAKER_GATE` 半双工防回声门控、双层记忆、90s 本地休眠提示音与断线自动重连；③ 网页控制台语音模式下拉框明确区分四档引擎与各自接入路径。 |
 | **v2.1** | 2026-12-31 | 升级至 **`assistant.py v7.1` + `offline_commands.py` + `masterpi-gemini-tunnel.service`**（海外 Google AI Studio 接入 + 旗舰语音全链路提速 + 灯色状态修复）：① 复用阿里云轻量机加固 `ghtunnel` 账号搭建独立 `masterpi-gemini-tunnel.service`（`127.0.0.1:18443` 加密端口转发，不依赖 Mac 开机），在网页模型选择器中明确分组区分 **阿里百炼 · 直连**（`qwen-max` / `qwen3.5-plus` / `qwen-plus`）与 **Google AI Studio · 阿里云隧道**（`gemini-3.5-flash` / `gemini-3.5-flash-lite` / `gemini-3.8-flash` / `gemini-3.1-pro-preview`，完整兼容 Gemini 3 工具调用 `thought_signature`），并新增顶部隧道健康与当前灯色徽章；② 全链路提速旗舰模式：内置线程安全 `KeepAliveHTTPSPool` 复用 TLS 连接、LLM 开启流式输出 + `SentenceStreamSpeaker` 首句抢跑连续 `paplay` 播报、VAD 静音尾长由 `0.8s` 缩至 `0.5s` 并加 `45ms` 无延迟确认提示音、精简提示词字数；③ 修复 `OfflineController.set_rgb()` 未记录当前 RGB 值导致 `get_robot_status()` 无法如实报出当前灯色的 Bug。 |
 | **v2.0** | 2026-12-25 | 升级至 **`assistant.py v7.0` + `hass_client.py v2.0`**（双脑旗舰语音 + 彻底防自回声 + 摄像头精准同音容错）：① 新增**高智商旗舰语音模式（默认，`smart_flagship`）**：本地自适应 RMS VAD（静默零流量）→ `qwen3.5-omni-flash` 家庭词强化 ASR → 旗舰大脑 **`qwen-max`**（实测 `0.75s`，可选 `qwen3.5-plus`/`qwen-plus`）→ 流式 `Tina` TTS 边下边播，同时保留 **⚡ 极速实时模式（`fast_realtime`）**，网页控制台支持一键切换并持久化；② 新增全局扬声器静音互斥门控 **`SPEAKER_GATE`** + `0.25s` 声卡排空 + `0.85s` 冷却，彻底根治网页播报串入实时麦与吞尾字回声；③ 升级 `hass_client.py`：移除找不到摄像头时静默回退第 1 个摄像头的坑，支持 `小猪窝 ↔ 小茱窝` 等同音匹配、同设备 `camera_control` 报 `500` 时自动切换可用 `motion_event` 实体，并向系统提示词动态注入 HASS 实时摄像头与设备清单。 |
 | **v1.5** | 2026-12-19 | 升级至 **`assistant.py v6.1` + `hass_client.py`**（深度接入 Home Assistant `我的家`）：① 通过 HASS 长期访问令牌（`0600` 存于树莓派 `.masterpi_voice.env`，0 密钥入库）安全对接 `http://192.168.31.97:8123`；② 新增 3 个全模态 AI 工具（`hass_list_devices` / `hass_control_device` / `hass_view_camera`），语音与网页打字均可直接控制全屋开关/灯/插座/空调/窗帘并调用视觉模型巡检任意 HASS 摄像头；③ 网页控制台顶部视频区升级为**多摄像头实时聚合切换器**（小车前置 + HASS 全部摄像头），并新增 **「🏠 智能家居 (HASS)」** 一键控制面板；④ 小米 5GHz 固定 Channel 149 + 树莓派恢复 `country=CN`，彻底根治每 63 秒断网（实测 0 断连 / 0 丢包）。 |

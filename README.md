@@ -1,6 +1,6 @@
 # MasterPi-OmniVoice
 
-**幻尔 MasterPi 树莓派机械臂小车的多供应商双模式 AI 语音视觉控制框架（v2.1）**——融合 **WonderEcho 100 条纯离线语音直控**、**多供应商旗舰大脑（阿里百炼直连 Qwen + Google AI Studio 经加密 SSH 隧道接入 Gemini 3）**、**Home Assistant 全屋智能家居与多摄像头联动** 及 **Omni-Console 网页聚合控制台**，专为无硬件 AEC 的低成本 USB 声卡（如微雪 `USB TO AUDIO`）与 32 位 Raspbian 树莓派 4B 深度优化。
+**幻尔 MasterPi 树莓派机械臂小车的多供应商双模式 AI 语音视觉控制框架（v2.2）**——融合 **WonderEcho 100 条纯离线语音直控**、**多供应商旗舰大脑（阿里百炼直连 Qwen + Google AI Studio 经加密 SSH 隧道接入 Gemini 4 / 3）**、**Google Live 原生端到端实时语音（`gemini-4-live` / `gemini-3.8-live`）**、**Home Assistant 全屋智能家居与多摄像头联动** 及 **Omni-Console 网页聚合控制台**，专为无硬件 AEC 的低成本 USB 声卡（如微雪 `USB TO AUDIO`）与 32 位 Raspbian 树莓派 4B 深度优化。
 
 ---
 
@@ -8,7 +8,7 @@
 
 - **在线 + 离线双模式智能路由**
   - **0 费用纯离线模式（96 个指令码 / 97 条口令）**：断网可用、毫秒级响应，完整覆盖底盘走位/避障、5 自由度机械臂特技、逗猫专场、灯光控制、原厂 OpenCV 视觉玩法、本地拍照存盘、离线数字语音报电量，以及 10 条智能家居预留口令创意映射与 30 个主题万能槽位。
-  - **在线多供应商双脑连续对话（`0x1A` 你好 / `0xB2` 动作二十八）**：默认采用低延迟流式旗舰架构（`0.5s` 本地 VAD → Keep-Alive ASR → 流式 `qwen-max` / `gemini-3.5-flash` 工具调用 → 首句抢跑流式 `Tina` TTS），并支持一键切换 `qwen3.8-omni-flash-realtime` 极速 WebSocket 模式；网页控制台明确区分 **阿里百炼 · 直连** 与 **Google AI Studio · 阿里云隧道**。
+  - **在线多供应商语音引擎（`0x1A` 你好 / `0xB2` 动作二十八）**：支持四档热切换——多脑旗舰流式模式（`qwen-max` / `gemini-4-helium` / `gemini-4-neon` / `gemini-3.5-flash` 等 10 款模型 + `0.5s` 本地 VAD + 首句抢跑流式 `Tina` TTS）、**Google 隧道原生实时语音（`gemini-4-live` / `gemini-3.8-live`，`BidiGenerateContent` WebSocket 24kHz 原生语音 + 13 项工具）**，以及阿里百炼直连实时 WebSocket（`qwen3.8-omni-flash-realtime`）。
   - **全局最高优先级离线急停（`0x09` 停下 / 停止）**：任何长动作或在线对话中随时毫秒级刹停四轮并退回待机。
 - **无硬件 AEC 也能 0 自打断、丝滑不卡顿**
   - 采用独立后台音频播放线程 + PulseAudio 原生 `paplay`（300 ms 预缓冲）+ `parecord`，彻底解决树莓派 ALSA↔PulseAudio 桥接卡音问题；
@@ -98,7 +98,7 @@ MASTERPI_HOST=pi@192.168.31.210 ./scripts/install_service.sh
 ```text
 masterpi-omni-voice/
 ├── src/
-│   ├── assistant.py           # v7.1 双模式主程序（Keep-Alive 连接池 + 多供应商流式大脑 + 分句抢跑 TTS + SPEAKER_GATE + HASS）
+│   ├── assistant.py           # v7.2 双模式主程序（Keep-Alive 连接池 + Gemini 4/3 多脑流式 + Google Live WebSocket + SPEAKER_GATE + HASS）
 │   ├── hass_client.py         # Home Assistant REST 客户端（同音/多实体容错匹配 + 摄像头抓拍/流代理 + 提示词注入）
 │   ├── web_console.py         # MasterPi Omni-Console 后端（HTTP :8090 / HTTPS :8443、模式/模型切换、HASS API、SSE）
 │   ├── web_ui.html            # 零外部依赖深色控制台前端（多摄像头 HUD + 分组多供应商切换 + 隧道/灯色徽章 + HASS + 离线口令）
