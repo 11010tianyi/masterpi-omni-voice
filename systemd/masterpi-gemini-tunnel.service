@@ -1,0 +1,25 @@
+[Unit]
+Description=MasterPi Google AI Studio Encrypted SSH Tunnel (via Aliyun ghtunnel)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pi
+ExecStart=/usr/bin/ssh -N -T \
+  -o ServerAliveInterval=30 \
+  -o ServerAliveCountMax=3 \
+  -o ExitOnForwardFailure=yes \
+  -o BatchMode=yes \
+  -o TCPKeepAlive=yes \
+  -o ConnectTimeout=12 \
+  -o StrictHostKeyChecking=yes \
+  -o UserKnownHostsFile=/home/pi/.ssh/known_hosts_ali_tunnel \
+  -i /home/pi/.ssh/id_ed25519_ali_tunnel \
+  -L 127.0.0.1:18443:generativelanguage.googleapis.com:443 \
+  ghtunnel@43.110.40.67
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

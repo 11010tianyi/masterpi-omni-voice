@@ -159,6 +159,7 @@ class OfflineController:
         self.active_thread = None
         self.active_rpc_func = False
         self.face_proc = None
+        self.current_rgb = (0, 0, 0)
         self.state = self._load_state()
 
     def _load_state(self):
@@ -245,12 +246,44 @@ class OfflineController:
             return 0
 
     def set_rgb(self, r, g, b):
+        r, g, b = int(r), int(g), int(b)
+        self.current_rgb = (r, g, b)
         try:
             self.rpc("SetSonarRGBMode", [0])
-            self.rpc("SetSonarRGB", [0, int(r), int(g), int(b)])
-            self.rpc("SetSonarRGB", [1, int(r), int(g), int(b)])
+            self.rpc("SetSonarRGB", [0, r, g, b])
+            self.rpc("SetSonarRGB", [1, r, g, b])
         except Exception:
             pass
+
+    def get_rgb_name(self):
+        r, g, b = self.current_rgb
+        if (r, g, b) == (0, 0, 0):
+            return "关闭"
+        if (r, g, b) == (0, 20, 40):
+            return "暗蓝色（待机）"
+        named = [
+            ((255, 0, 0), "红色"),
+            ((0, 255, 0), "绿色"),
+            ((0, 200, 100), "绿色（聆听）"),
+            ((0, 0, 255), "蓝色"),
+            ((0, 120, 255), "亮蓝色（收音中）"),
+            ((255, 200, 0), "黄色"),
+            ((255, 180, 0), "黄色"),
+            ((255, 120, 0), "橙色"),
+            ((255, 80, 0), "橙色"),
+            ((180, 0, 255), "紫色"),
+            ((180, 60, 255), "紫色（思考/播报）"),
+            ((0, 220, 255), "青色"),
+            ((220, 220, 220), "白色"),
+            ((255, 255, 255), "白色"),
+        ]
+        for rgb, label in named:
+            if (r, g, b) == rgb:
+                return label
+        best = min(named, key=lambda item: sum((a - c) ** 2 for a, c in zip((r, g, b), item[0])))
+        if sum((a - c) ** 2 for a, c in zip((r, g, b), best[0])) <= 18000:
+            return best[1]
+        return "RGB({},{},{})".format(r, g, b)
 
     def flash_rgb(self, r, g, b, times=2, on_s=0.18, off_s=0.15):
         for _ in range(times):

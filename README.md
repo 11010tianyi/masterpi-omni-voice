@@ -1,6 +1,6 @@
 # MasterPi-OmniVoice
 
-**幻尔 MasterPi 树莓派机械臂小车的双模式 AI 语音视觉控制框架**——融合 **WonderEcho 100 条纯离线语音直控** 与 **阿里云百炼实时全模态大模型（Qwen3.8-Omni Realtime + Qwen3.5-Omni 视觉）**，专为无硬件 AEC 的低成本 USB 声卡（如微雪 `USB TO AUDIO`）与 32 位 Raspbian 树莓派 4B 深度优化。
+**幻尔 MasterPi 树莓派机械臂小车的多供应商双模式 AI 语音视觉控制框架（v2.1）**——融合 **WonderEcho 100 条纯离线语音直控**、**多供应商旗舰大脑（阿里百炼直连 Qwen + Google AI Studio 经加密 SSH 隧道接入 Gemini 3）**、**Home Assistant 全屋智能家居与多摄像头联动** 及 **Omni-Console 网页聚合控制台**，专为无硬件 AEC 的低成本 USB 声卡（如微雪 `USB TO AUDIO`）与 32 位 Raspbian 树莓派 4B 深度优化。
 
 ---
 
@@ -8,7 +8,7 @@
 
 - **在线 + 离线双模式智能路由**
   - **0 费用纯离线模式（96 个指令码 / 97 条口令）**：断网可用、毫秒级响应，完整覆盖底盘走位/避障、5 自由度机械臂特技、逗猫专场、灯光控制、原厂 OpenCV 视觉玩法、本地拍照存盘、离线数字语音报电量，以及 10 条智能家居预留口令创意映射与 30 个主题万能槽位。
-  - **在线全模态连续对话（`0x1A` 你好 / `0xB2` 动作二十八）**：直连百炼 `qwen3.8-omni-flash-realtime` WebSocket，支持自然口语多轮连续对话与实时 Function Calling。
+  - **在线多供应商双脑连续对话（`0x1A` 你好 / `0xB2` 动作二十八）**：默认采用低延迟流式旗舰架构（`0.5s` 本地 VAD → Keep-Alive ASR → 流式 `qwen-max` / `gemini-3.5-flash` 工具调用 → 首句抢跑流式 `Tina` TTS），并支持一键切换 `qwen3.8-omni-flash-realtime` 极速 WebSocket 模式；网页控制台明确区分 **阿里百炼 · 直连** 与 **Google AI Studio · 阿里云隧道**。
   - **全局最高优先级离线急停（`0x09` 停下 / 停止）**：任何长动作或在线对话中随时毫秒级刹停四轮并退回待机。
 - **无硬件 AEC 也能 0 自打断、丝滑不卡顿**
   - 采用独立后台音频播放线程 + PulseAudio 原生 `paplay`（300 ms 预缓冲）+ `parecord`，彻底解决树莓派 ALSA↔PulseAudio 桥接卡音问题；
@@ -98,19 +98,20 @@ MASTERPI_HOST=pi@192.168.31.210 ./scripts/install_service.sh
 ```text
 masterpi-omni-voice/
 ├── src/
-│   ├── assistant.py           # v7.0 双模式主程序（双脑旗舰/实时语音引擎 + SPEAKER_GATE 防回声 + HASS 工具 + 记忆）
+│   ├── assistant.py           # v7.1 双模式主程序（Keep-Alive 连接池 + 多供应商流式大脑 + 分句抢跑 TTS + SPEAKER_GATE + HASS）
 │   ├── hass_client.py         # Home Assistant REST 客户端（同音/多实体容错匹配 + 摄像头抓拍/流代理 + 提示词注入）
 │   ├── web_console.py         # MasterPi Omni-Console 后端（HTTP :8090 / HTTPS :8443、模式/模型切换、HASS API、SSE）
-│   ├── web_ui.html            # 零外部依赖深色控制台前端（多摄像头 HUD + 双脑切换 + 打字/语音测 AI + HASS + 离线口令）
-│   └── offline_commands.py    # 全部 100 条 WonderEcho 离线命令词引擎（含完整 6 幕 2 分钟独舞）
+│   ├── web_ui.html            # 零外部依赖深色控制台前端（多摄像头 HUD + 分组多供应商切换 + 隧道/灯色徽章 + HASS + 离线口令）
+│   └── offline_commands.py    # 全部 100 条 WonderEcho 离线命令词引擎（含完整 6 幕 2 分钟独舞与 RGB 灯色状态追踪）
 ├── scripts/
 │   ├── deploy.sh              # 一键同步部署与重启脚本
-│   ├── install_service.sh     # 一键安装 systemd 开机自启与关闭 Wi-Fi 省电服务
+│   ├── install_service.sh     # 一键安装 systemd 开机自启（语音助手 + 关 Wi-Fi 省电 + Gemini 隧道）
 │   ├── run_service.sh         # systemd 启动包装脚本（等待 RPC/PulseAudio 就绪与声卡防啸叫）
 │   └── verify_coverage.py     # 指令码覆盖率与语法自检脚本
 ├── systemd/
 │   ├── masterpi-omnivoice.service
-│   └── masterpi-wifi-nopowersave.service
+│   ├── masterpi-wifi-nopowersave.service
+│   └── masterpi-gemini-tunnel.service
 └── docs/
     ├── USER_MANUAL.md         # 完整用户手册（含 100 条口令速查表与 systemd 运维指南）
     ├── HARDWARE_NOTES.md      # 硬件踩坑记录（I2C 0x7A、微雪防啸叫、WonderEcho 协议、Wi-Fi 调优）

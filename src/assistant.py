@@ -1,14 +1,17 @@
 #!/usr/bin/python3
 # -*- coding: utf-8 -*-
 """
-MasterPi Dual-Mode Offline + Dual-Brain Online AI Assistant + Omni-Console + HASS (v7.0 / Manual v2.0)
+MasterPi Dual-Mode Offline + Multi-Provider Dual-Brain AI Assistant + Omni-Console + HASS (v7.1 / Manual v2.1)
 Dual-Brain Online Voice Modes (switchable live via Web Console & persisted in state.json):
-  - smart_flagship (default): Local adaptive RMS VAD -> qwen3.5-omni-flash ASR -> Flagship LLM (qwen-max / qwen3.5-plus / qwen-plus) + tools -> streaming Tina TTS.
+  - smart_flagship (default): Local adaptive RMS VAD (0.5s tail) -> Keep-Alive ASR -> Streaming Multi-Provider LLM
+    (Alibaba Bailian Direct: qwen-max / qwen3.5-plus / qwen-plus | Google AI Studio via Aliyun Tunnel: gemini-3.5-flash /
+    gemini-3.5-flash-lite / gemini-3.8-flash / gemini-3.1-pro-preview) -> Early Sentence-Chunked Streaming Tina TTS.
   - fast_realtime: Ultra-low-latency qwen3.8-omni-flash-realtime WebSocket with global echo-mute mutex & auto-reconnect.
 """
 import argparse
 import asyncio
 import base64
+import http.client
 import io
 import json
 import math
@@ -16,6 +19,8 @@ import os
 import queue
 import re
 import signal
+import socket
+import ssl
 import struct
 import subprocess
 import sys
@@ -48,14 +53,40 @@ ENV_PATH = "/home/pi/.masterpi_voice.env"
 MEMORY_PATH = "/home/pi/masterpi_voice/memory.json"
 REALTIME_MODEL = "qwen3.8-omni-flash-realtime"
 VISION_MODEL = "qwen3.5-omni-flash"
-CHAT_MODEL = "qwen-max"
-AVAILABLE_CHAT_MODELS = ("qwen-max", "qwen3.5-plus", "qwen-plus")
+CHAT_MODEL = "bailian:qwen-max"
+CHAT_MODEL_CATALOG = [
+    {"id": "bailian:qwen-max", "provider": "bailian", "model": "qwen-max", "access": "阿里百炼 · 直连", "label": "qwen-max（旗舰·快）"},
+    {"id": "bailian:qwen3.5-plus", "provider": "bailian", "model": "qwen3.5-plus", "access": "阿里百炼 · 直连", "label": "qwen3.5-plus（深度）"},
+    {"id": "bailian:qwen-plus", "provider": "bailian", "model": "qwen-plus", "access": "阿里百炼 · 直连", "label": "qwen-plus（均衡）"},
+    {"id": "gemini:gemini-3.5-flash", "provider": "gemini", "model": "gemini-3.5-flash", "effort": "minimal", "access": "Google AI Studio · 阿里云隧道", "label": "gemini-3.5-flash（高速旗舰 ~0.9s）"},
+    {"id": "gemini:gemini-3.5-flash-lite", "provider": "gemini", "model": "gemini-3.5-flash-lite", "effort": "minimal", "access": "Google AI Studio · 阿里云隧道", "label": "gemini-3.5-flash-lite（超轻极速 ~0.8s）"},
+    {"id": "gemini:gemini-3.8-flash", "provider": "gemini", "model": "gemini-3.8-flash", "effort": "low", "access": "Google AI Studio · 阿里云隧道", "label": "gemini-3.8-flash（强推理均衡）"},
+    {"id": "gemini:gemini-3.1-pro-preview", "provider": "gemini", "model": "gemini-3.1-pro-preview", "effort": "low", "access": "Google AI Studio · 阿里云隧道", "label": "gemini-3.1-pro-preview（顶级推理）"},
+]
+CHAT_MODEL_MAP = {item["id"]: item for item in CHAT_MODEL_CATALOG}
+AVAILABLE_CHAT_MODELS = tuple(item["id"] for item in CHAT_MODEL_CATALOG)
+LEGACY_MODEL_ALIASES = {
+    "qwen-max": "bailian:qwen-max",
+    "qwen3.5-plus": "bailian:qwen3.5-plus",
+    "qwen-plus": "bailian:qwen-plus",
+}
 AVAILABLE_VOICE_MODES = ("smart_flagship", "fast_realtime")
 DEFAULT_VOICE_MODE = "smart_flagship"
+DASHSCOPE_HOST = "dashscope.aliyuncs.com"
+DASHSCOPE_CHAT_PATH = "/compatible-mode/v1/chat/completions"
+GEMINI_TARGET_HOST = "generativelanguage.googleapis.com"
+GEMINI_CHAT_PATH = "/v1beta/openai/chat/completions"
 VISION_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
 VOICE = "Tina"
 WEB_HTTP_PORT = int(os.environ.get("MASTERPI_WEB_PORT", "8090"))
 WEB_HTTPS_PORT = int(os.environ.get("MASTERPI_WEB_HTTPS_PORT", "8443"))
+
+
+def normalize_chat_model(model_id):
+    if not model_id:
+        return CHAT_MODEL
+    m = LEGACY_MODEL_ALIASES.get(str(model_id).strip(), str(model_id).strip())
+    return m if m in CHAT_MODEL_MAP else CHAT_MODEL
 
 IDLE_TIMEOUT_SEC = float(os.environ.get("MASTERPI_IDLE_TIMEOUT_SEC", "90.0"))
 ECHO_COOLDOWN_SEC = 0.85
@@ -75,7 +106,7 @@ MAX_RECONNECT_ATTEMPTS = 2
 
 BASE_SYSTEM_PROMPT = (
     "你是安装在幻尔 MasterPi 机械臂小车上的智能语音助手，名字叫小幻。"
-    "性格活泼亲切、说话简短自然（每次回复控制在1到2句话以内，适合语音播报，不用列表或符号）。"
+    "性格活泼亲切、说话简短干脆（默认1句话、不超过25个字，直接说重点，不用列表或符号）。"
     "【重要防误唤醒规则】车上离线唤醒模块的唤醒词是两只猫的名字连读，所以你说话时绝对不要把“茉莉”和“黑茶”连在一起说（不要说“茉莉黑茶”或“茉莉和黑茶”），否则会误触发旁边的离线模块喊“我在”；提到猫时可以说“两只小猫”，或者只单独说其中一个名字。"
     "【工具与精准控制规则】"
     "1. 底盘控制 move_chassis 支持前进、避障前进、后退、左右横移、原地旋转（单次上限200厘米或1800度即5圈，内置超声波防撞；注意这是底盘限制不是机械臂限制）。如果工具返回轮子被锁定，如实告知主人可喊离线口令“执行动作二十七”或让我帮你解锁。"
@@ -85,7 +116,7 @@ BASE_SYSTEM_PROMPT = (
     "3. 凡是主人问“看到了什么、前面有什么、猫在不在”，必须先调用 look_camera 获取真实画面，严格如实回答，看不清或没看到绝不编造。"
     "4. 凡是主人问“几点了、今天几号”，必须先调用 get_current_time 获取准确时间。"
     "5. 凡是主人让你“记住某件事”或告知重要偏好/规矩，调用 remember_fact 永久记住；让你忘掉某件事，调用 forget_fact。"
-    "6. 凡是主人问电量、温度或前方距离，调用 get_robot_status。"
+    "6. 凡是主人问电量、温度、灯光颜色或前方距离，调用 get_robot_status。"
     "7. 你已接入家里的 Home Assistant 智能家居系统："
     "   - 查家里有哪些智能设备、摄像头或温湿度/门磁状态，调用 hass_list_devices；"
     "   - 控制家里的开关、灯、插座（如饮水机、鱼缸、打印机）、空调、风扇、窗帘、电视等，调用 hass_control_device；"
@@ -182,7 +213,7 @@ TOOLS = [
     {
         "type": "function",
         "name": "get_robot_status",
-        "description": "获取小车当前电池电压、CPU温度、前方超声波距离和轮子锁定状态",
+        "description": "获取小车当前电池电压、CPU温度、超声波RGB灯颜色、前方距离和轮子锁定状态",
         "parameters": {"type": "object", "properties": {}}
     },
     {
@@ -397,15 +428,224 @@ def build_system_prompt(ctrl):
     return "\n".join(parts)
 
 
-def load_api_key():
+def load_env_map():
+    env = {}
     if not os.path.exists(ENV_PATH):
-        raise RuntimeError("Missing " + ENV_PATH)
-    with open(ENV_PATH, "r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if line.startswith("DASHSCOPE_API_KEY="):
-                return line.split("=", 1)[1].strip()
-    raise RuntimeError("DASHSCOPE_API_KEY not found in env file")
+        return env
+    try:
+        with open(ENV_PATH, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                env[k.strip()] = v.strip()
+    except Exception:
+        pass
+    return env
+
+
+def load_api_key():
+    env = load_env_map()
+    key = env.get("DASHSCOPE_API_KEY", "").strip()
+    if not key:
+        raise RuntimeError("DASHSCOPE_API_KEY not found in " + ENV_PATH)
+    return key
+
+
+def load_gemini_config():
+    env = load_env_map()
+    return {
+        "api_key": env.get("GEMINI_API_KEY", "").strip(),
+        "tunnel_host": env.get("GEMINI_TUNNEL_HOST", "127.0.0.1").strip() or "127.0.0.1",
+        "tunnel_port": int(env.get("GEMINI_TUNNEL_PORT", "18443") or "18443"),
+    }
+
+
+_TUNNEL_CHECK_CACHE = {"ts": 0.0, "ok": False}
+
+
+def check_gemini_tunnel():
+    now = time.time()
+    if now - _TUNNEL_CHECK_CACHE["ts"] < 5.0:
+        return _TUNNEL_CHECK_CACHE["ok"]
+    cfg = load_gemini_config()
+    ok = False
+    try:
+        s = socket.create_connection((cfg["tunnel_host"], cfg["tunnel_port"]), timeout=0.35)
+        s.close()
+        ok = True
+    except Exception:
+        ok = False
+    _TUNNEL_CHECK_CACHE["ts"] = now
+    _TUNNEL_CHECK_CACHE["ok"] = ok
+    return ok
+
+
+class KeepAliveHTTPSPool:
+    """Thread-safe persistent HTTPS connection pool with optional SSH-tunnel SNI override."""
+
+    def __init__(self, target_host, target_port=443, connect_host=None, connect_port=None, timeout=25.0):
+        self.target_host = target_host
+        self.target_port = int(target_port)
+        self.connect_host = connect_host or target_host
+        self.connect_port = int(connect_port or target_port)
+        self.timeout = float(timeout)
+        self._ctx = ssl.create_default_context()
+        self._pool = queue.LifoQueue(maxsize=6)
+
+    def _new_conn(self):
+        if self.connect_host != self.target_host or self.connect_port != self.target_port:
+            chost = self.connect_host
+            cport = self.connect_port
+            thost = self.target_host
+
+            class _TunnelConn(http.client.HTTPSConnection):
+                def connect(inner_self):
+                    sock = socket.create_connection((chost, cport), inner_self.timeout)
+                    try:
+                        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    except Exception:
+                        pass
+                    inner_self.sock = inner_self._context.wrap_socket(sock, server_hostname=thost)
+
+            return _TunnelConn(self.target_host, self.target_port, timeout=self.timeout, context=self._ctx)
+        return http.client.HTTPSConnection(self.target_host, self.target_port, timeout=self.timeout, context=self._ctx)
+
+    def acquire(self):
+        while True:
+            try:
+                conn, ts = self._pool.get_nowait()
+            except queue.Empty:
+                return self._new_conn(), False
+            if (time.time() - ts) > 50.0 or conn.sock is None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                continue
+            return conn, True
+
+    def release(self, conn):
+        if conn is None or conn.sock is None:
+            return
+        try:
+            self._pool.put_nowait((conn, time.time()))
+        except queue.Full:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def post_json(self, path, headers, payload, timeout=None):
+        body = json.dumps(payload).encode("utf-8")
+        hdrs = dict(headers)
+        hdrs.setdefault("Host", self.target_host)
+        hdrs.setdefault("Content-Type", "application/json")
+        hdrs.setdefault("Connection", "keep-alive")
+        for attempt in range(2):
+            conn, reused = self.acquire()
+            if timeout is not None:
+                conn.timeout = timeout
+            try:
+                conn.request("POST", path, body=body, headers=hdrs)
+                resp = conn.getresponse()
+                raw = resp.read()
+                status = resp.status
+                if status == 200 and not resp.will_close:
+                    self.release(conn)
+                else:
+                    conn.close()
+                if status != 200:
+                    raise RuntimeError("HTTP {}: {}".format(status, raw.decode("utf-8", "replace")[:260]))
+                return json.loads(raw.decode("utf-8"))
+            except (http.client.HTTPException, OSError, BrokenPipeError):
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                if reused and attempt == 0:
+                    continue
+                raise
+
+    def post_sse(self, path, headers, payload, timeout=None):
+        body = json.dumps(payload).encode("utf-8")
+        hdrs = dict(headers)
+        hdrs.setdefault("Host", self.target_host)
+        hdrs.setdefault("Content-Type", "application/json")
+        hdrs.setdefault("Connection", "keep-alive")
+        conn = None
+        resp = None
+        for attempt in range(2):
+            conn, reused = self.acquire()
+            if timeout is not None:
+                conn.timeout = timeout
+            try:
+                conn.request("POST", path, body=body, headers=hdrs)
+                resp = conn.getresponse()
+                break
+            except (http.client.HTTPException, OSError, BrokenPipeError):
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                conn = None
+                if reused and attempt == 0:
+                    continue
+                raise
+        try:
+            if resp.status != 200:
+                err = resp.read().decode("utf-8", "replace")[:260]
+                raise RuntimeError("HTTP {}: {}".format(resp.status, err))
+            completed = False
+            while True:
+                line = resp.readline()
+                if not line:
+                    completed = True
+                    break
+                s = line.decode("utf-8", "ignore").strip()
+                if not s.startswith("data:"):
+                    continue
+                if s == "data: [DONE]":
+                    try:
+                        resp.read()
+                    except Exception:
+                        pass
+                    completed = True
+                    break
+                try:
+                    yield json.loads(s[5:].strip())
+                except Exception:
+                    continue
+            if completed and not resp.will_close:
+                self.release(conn)
+                conn = None
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+
+DASHSCOPE_POOL = KeepAliveHTTPSPool(DASHSCOPE_HOST, 443, timeout=25.0)
+_GEMINI_POOL_LOCK = threading.Lock()
+_GEMINI_POOL_STATE = {"key": None, "pool": None}
+
+
+def get_gemini_pool():
+    cfg = load_gemini_config()
+    endpoint_key = (cfg["tunnel_host"], cfg["tunnel_port"])
+    with _GEMINI_POOL_LOCK:
+        if _GEMINI_POOL_STATE["pool"] is None or _GEMINI_POOL_STATE["key"] != endpoint_key:
+            _GEMINI_POOL_STATE["pool"] = KeepAliveHTTPSPool(
+                GEMINI_TARGET_HOST, 443,
+                connect_host=cfg["tunnel_host"],
+                connect_port=cfg["tunnel_port"],
+                timeout=25.0,
+            )
+            _GEMINI_POOL_STATE["key"] = endpoint_key
+        return _GEMINI_POOL_STATE["pool"], cfg
 
 
 def ensure_audio_mixer(ctrl):
@@ -596,6 +836,8 @@ def get_robot_status(ctrl):
         "battery_voltage_v": round(mv / 1000.0, 2) if mv else None,
         "cpu_temp_c": temp_c,
         "front_obstacle_cm": round(mm / 10.0, 1) if mm else None,
+        "led_rgb": list(getattr(ctrl, "current_rgb", (0, 0, 0))),
+        "led_color": ctrl.get_rgb_name() if hasattr(ctrl, "get_rgb_name") else "未知",
         "wheels_locked": ctrl.wheels_locked,
         "speed_level": ctrl.speed_cfg()["name"],
         "saved_long_term_facts": len(mem.get("facts", [])),
@@ -645,13 +887,12 @@ def analyze_jpeg_with_vision(api_key, jpg_bytes, question="", source_label="机�
             ]
         }]
     }
-    req = urllib.request.Request(
-        VISION_URL,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Authorization": "Bearer " + api_key, "Content-Type": "application/json"},
+    res = DASHSCOPE_POOL.post_json(
+        DASHSCOPE_CHAT_PATH,
+        {"Authorization": "Bearer " + api_key},
+        payload,
+        timeout=14.0,
     )
-    with urllib.request.urlopen(req, timeout=14) as r:
-        res = json.loads(r.read().decode("utf-8"))
     desc = res["choices"][0]["message"]["content"].strip()
     return {
         "ok": True,
@@ -1449,13 +1690,12 @@ def transcribe_audio_wav(api_key, wav_b64):
             ],
         }],
     }
-    req = urllib.request.Request(
-        VISION_URL,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Authorization": "Bearer " + api_key, "Content-Type": "application/json"},
+    res = DASHSCOPE_POOL.post_json(
+        DASHSCOPE_CHAT_PATH,
+        {"Authorization": "Bearer " + api_key},
+        payload,
+        timeout=15.0,
     )
-    with urllib.request.urlopen(req, timeout=15.0) as r:
-        res = json.loads(r.read().decode("utf-8"))
     txt = (res["choices"][0]["message"].get("content") or "").strip()
     # Filter common ASR silence placeholders
     if txt in ("空", "空字符串", "静音", "无", "无人声", "。", ".", "..."):
@@ -1481,7 +1721,7 @@ def pcm16_rms(pcm_bytes):
 
 
 def synthesize_speech_pcm(api_key, text):
-    """Synthesize speech using qwen3.5-omni-flash streaming audio output (24kHz mono S16LE)."""
+    """Synthesize speech using qwen3.5-omni-flash streaming audio output (24kHz mono S16LE) over Keep-Alive pool."""
     payload = {
         "model": VISION_MODEL,
         "messages": [{"role": "user", "content": "请自然清晰地原样朗读以下内容，不要增删任何字：" + text[:240]}],
@@ -1489,107 +1729,137 @@ def synthesize_speech_pcm(api_key, text):
         "audio": {"voice": VOICE, "format": "wav"},
         "stream": True,
     }
-    req = urllib.request.Request(
-        VISION_URL,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Authorization": "Bearer " + api_key, "Content-Type": "application/json"},
-    )
     pcm = bytearray()
-    with urllib.request.urlopen(req, timeout=18.0) as r:
-        for raw in r:
-            s = raw.decode("utf-8", "ignore").strip()
-            if not s.startswith("data:") or s == "data: [DONE]":
-                continue
-            try:
-                j = json.loads(s[5:].strip())
-            except Exception:
-                continue
-            ch = j.get("choices") or []
-            if not ch:
-                continue
-            aud = (ch[0].get("delta") or {}).get("audio") or {}
-            b64 = aud.get("data")
-            if b64:
-                pcm.extend(base64.b64decode(b64))
+    for j in DASHSCOPE_POOL.post_sse(DASHSCOPE_CHAT_PATH, {"Authorization": "Bearer " + api_key}, payload, timeout=18.0):
+        ch = j.get("choices") or []
+        if not ch:
+            continue
+        aud = (ch[0].get("delta") or {}).get("audio") or {}
+        b64 = aud.get("data")
+        if b64:
+            pcm.extend(base64.b64decode(b64))
     return bytes(pcm)
 
 
+class SentenceStreamSpeaker:
+    """
+    Streams sentence-chunked TTS sequentially into a SINGLE continuous paplay process
+    while holding SPEAKER_GATE continuously across all clauses (zero gaps, zero echo).
+    """
+
+    def __init__(self, api_key, stop_check=None):
+        self.api_key = api_key
+        self.stop_check = stop_check
+        self._q = queue.Queue()
+        self._started = False
+        self._thread = None
+        self.first_audio_ts = None
+
+    def push_sentence(self, text):
+        text = (text or "").strip()
+        if not text:
+            return
+        if not self._started:
+            self._started = True
+            self._thread = threading.Thread(target=self._worker, daemon=True)
+            self._thread.start()
+        self._q.put(text)
+
+    def finish(self):
+        if not self._started:
+            return
+        self._q.put(None)
+        if self._thread is not None:
+            self._thread.join(timeout=35.0)
+
+    def _worker(self):
+        SPEAKER_GATE.begin()
+        proc = None
+        prebuf = bytearray()
+        try:
+            while True:
+                clause = self._q.get()
+                if clause is None:
+                    break
+                if self.stop_check and self.stop_check():
+                    break
+                payload = {
+                    "model": VISION_MODEL,
+                    "messages": [{"role": "user", "content": "请自然清晰地原样朗读以下内容，不要增删任何字：" + clause[:240]}],
+                    "modalities": ["text", "audio"],
+                    "audio": {"voice": VOICE, "format": "wav"},
+                    "stream": True,
+                }
+                first_chunk = True
+                try:
+                    for j in DASHSCOPE_POOL.post_sse(
+                        DASHSCOPE_CHAT_PATH,
+                        {"Authorization": "Bearer " + self.api_key},
+                        payload,
+                        timeout=18.0,
+                    ):
+                        if self.stop_check and self.stop_check():
+                            break
+                        ch = j.get("choices") or []
+                        if not ch:
+                            continue
+                        aud = (ch[0].get("delta") or {}).get("audio") or {}
+                        b64 = aud.get("data")
+                        if not b64:
+                            continue
+                        data = base64.b64decode(b64)
+                        if first_chunk and data[:4] == b"RIFF" and len(data) > 44:
+                            data = data[44:]
+                        first_chunk = False
+                        if not data:
+                            continue
+                        if self.first_audio_ts is None:
+                            self.first_audio_ts = time.time()
+                        if proc is None:
+                            prebuf.extend(data)
+                            if len(prebuf) >= 3840:  # 80ms pre-buffer
+                                proc = subprocess.Popen(
+                                    ["paplay", "--raw", "--rate=24000", "--channels=1", "--format=s16le", "--latency-msec=100"],
+                                    stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                )
+                                proc.stdin.write(prebuf)
+                                proc.stdin.flush()
+                                prebuf.clear()
+                        else:
+                            proc.stdin.write(data)
+                            proc.stdin.flush()
+                except Exception as e:
+                    log("Clause TTS error: " + str(e))
+            if proc is None and prebuf:
+                proc = subprocess.Popen(
+                    ["paplay", "--raw", "--rate=24000", "--channels=1", "--format=s16le", "--latency-msec=100"],
+                    stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+                proc.stdin.write(prebuf)
+                proc.stdin.flush()
+            if proc is not None:
+                if proc.stdin:
+                    proc.stdin.close()
+                proc.wait(timeout=25.0)
+        except Exception as e:
+            log("SentenceStreamSpeaker error: " + str(e))
+            if proc is not None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        finally:
+            SPEAKER_GATE.end()
+
+
 def stream_tts_on_robot(api_key, text, stop_check=None):
-    """Stream TTS directly into paplay as chunks arrive, protected by SPEAKER_GATE."""
+    """Stream TTS directly into paplay via Keep-Alive pool, protected by SPEAKER_GATE."""
     text = (text or "").strip()
     if not text:
         return
-    payload = {
-        "model": VISION_MODEL,
-        "messages": [{"role": "user", "content": "请自然清晰地原样朗读以下内容，不要增删任何字：" + text[:260]}],
-        "modalities": ["text", "audio"],
-        "audio": {"voice": VOICE, "format": "wav"},
-        "stream": True,
-    }
-    req = urllib.request.Request(
-        VISION_URL,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Authorization": "Bearer " + api_key, "Content-Type": "application/json"},
-    )
-    SPEAKER_GATE.begin()
-    proc = None
-    prebuf = bytearray()
-    first_chunk = True
-    try:
-        with urllib.request.urlopen(req, timeout=18.0) as r:
-            for raw in r:
-                if stop_check and stop_check():
-                    break
-                s = raw.decode("utf-8", "ignore").strip()
-                if not s.startswith("data:") or s == "data: [DONE]":
-                    continue
-                try:
-                    j = json.loads(s[5:].strip())
-                except Exception:
-                    continue
-                ch = j.get("choices") or []
-                if not ch:
-                    continue
-                aud = (ch[0].get("delta") or {}).get("audio") or {}
-                b64 = aud.get("data")
-                if not b64:
-                    continue
-                data = base64.b64decode(b64)
-                if first_chunk and data[:4] == b"RIFF" and len(data) > 44:
-                    data = data[44:]
-                first_chunk = False
-                if proc is None:
-                    prebuf.extend(data)
-                    if len(prebuf) >= 4800:  # 100ms pre-buffer
-                        proc = subprocess.Popen(
-                            ["paplay", "--raw", "--rate=24000", "--channels=1", "--format=s16le", "--latency-msec=120"],
-                            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                        )
-                        proc.stdin.write(prebuf)
-                        proc.stdin.flush()
-                        prebuf.clear()
-                else:
-                    proc.stdin.write(data)
-        if proc is None and prebuf:
-            proc = subprocess.Popen(
-                ["paplay", "--raw", "--rate=24000", "--channels=1", "--format=s16le", "--latency-msec=120"],
-                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            )
-            proc.stdin.write(prebuf)
-            proc.stdin.flush()
-        if proc is not None:
-            if proc.stdin:
-                proc.stdin.close()
-            proc.wait(timeout=20.0)
-    except Exception as e:
-        log("Stream TTS error: " + str(e))
-        if proc is not None:
-            try:
-                proc.kill()
-            except Exception:
-                pass
-    finally:
-        SPEAKER_GATE.end()
+    sp = SentenceStreamSpeaker(api_key, stop_check=stop_check)
+    sp.push_sentence(text[:260])
+    sp.finish()
 
 
 def pcm24k_to_wav_b64(pcm_bytes):
@@ -1625,34 +1895,133 @@ def play_pcm_on_robot(pcm_bytes):
         SPEAKER_GATE.end()
 
 
-def call_flagship_turn(ctrl, api_key, model_name, messages, allow_end=True):
-    """Run multi-step tool calling on flagship LLM (qwen-max / qwen3.5-plus / qwen-plus)."""
+_HARD_BREAK_RE = re.compile(r"[。！？!?；;\n]")
+_SOFT_BREAK_RE = re.compile(r"[，,、：:]")
+
+
+def _pop_ready_clauses(buf):
+    """Extract ready-to-speak clauses from streaming text buffer."""
+    out = []
+    while buf:
+        m = _HARD_BREAK_RE.search(buf)
+        if m:
+            piece = buf[:m.end()].strip()
+            buf = buf[m.end():]
+            if piece:
+                out.append(piece)
+            continue
+        if len(buf) >= 14:
+            m2 = _SOFT_BREAK_RE.search(buf)
+            if m2 and m2.end() >= 8:
+                piece = buf[:m2.end()].strip()
+                buf = buf[m2.end():]
+                if piece:
+                    out.append(piece)
+                continue
+        break
+    return out, buf
+
+
+def call_flagship_turn(ctrl, api_key, model_id, messages, allow_end=True, on_sentence=None, stop_check=None):
+    """
+    Streaming multi-provider LLM turn with OpenAI-compatible function calling
+    (preserves Gemini 3 thought_signature extra_content) and early sentence-chunked TTS callback.
+    """
+    norm_id = normalize_chat_model(model_id)
+    spec = CHAT_MODEL_MAP[norm_id]
+    provider = spec["provider"]
+    raw_model = spec["model"]
+
+    if provider == "gemini":
+        pool, gcfg = get_gemini_pool()
+        gkey = gcfg.get("api_key", "")
+        if not gkey:
+            raise RuntimeError("未配置 GEMINI_API_KEY（请检查 /home/pi/.masterpi_voice.env）")
+        path = GEMINI_CHAT_PATH
+        headers = {"Authorization": "Bearer " + gkey}
+    else:
+        pool = DASHSCOPE_POOL
+        path = DASHSCOPE_CHAT_PATH
+        headers = {"Authorization": "Bearer " + api_key}
+
     tools_payload = ALL_CHAT_TOOLS if allow_end else CHAT_TOOLS
     reply_text = ""
     tool_trace = []
     want_end = False
+    emitted_any = False
 
     for _ in range(5):
         payload = {
-            "model": model_name,
+            "model": raw_model,
             "messages": messages,
             "tools": tools_payload,
             "tool_choice": "auto",
+            "stream": True,
         }
-        req = urllib.request.Request(
-            VISION_URL,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Authorization": "Bearer " + api_key, "Content-Type": "application/json"},
-        )
-        with urllib.request.urlopen(req, timeout=25.0) as r:
-            resp = json.loads(r.read().decode("utf-8"))
-        msg = resp["choices"][0]["message"]
-        tcalls = msg.get("tool_calls") or []
+        if provider == "gemini" and spec.get("effort"):
+            payload["reasoning_effort"] = spec["effort"]
+
+        content_parts = []
+        tc_map = {}
+        clause_buf = ""
+        saw_tool = False
+
+        for j in pool.post_sse(path, headers, payload, timeout=28.0):
+            if stop_check and stop_check():
+                break
+            ch = j.get("choices") or []
+            if not ch:
+                continue
+            delta = ch[0].get("delta") or {}
+
+            tcs_delta = delta.get("tool_calls") or []
+            if tcs_delta:
+                saw_tool = True
+                for tc in tcs_delta:
+                    idx = tc.get("index", 0)
+                    if idx not in tc_map:
+                        tc_map[idx] = {
+                            "id": tc.get("id") or "call_{}".format(idx),
+                            "type": tc.get("type") or "function",
+                            "function": {"name": "", "arguments": ""},
+                        }
+                    if tc.get("id"):
+                        tc_map[idx]["id"] = tc["id"]
+                    if tc.get("extra_content"):
+                        tc_map[idx]["extra_content"] = tc["extra_content"]
+                    fn = tc.get("function") or {}
+                    if fn.get("name"):
+                        tc_map[idx]["function"]["name"] += fn["name"]
+                    if fn.get("arguments"):
+                        tc_map[idx]["function"]["arguments"] += fn["arguments"]
+
+            c = delta.get("content")
+            if c:
+                content_parts.append(c)
+                if on_sentence is not None and not saw_tool:
+                    clause_buf += c
+                    ready, clause_buf = _pop_ready_clauses(clause_buf)
+                    for piece in ready:
+                        on_sentence(piece)
+                        emitted_any = True
+
+        tcalls = [tc_map[k] for k in sorted(tc_map.keys()) if tc_map[k]["function"]["name"]]
+        full_content = "".join(content_parts).strip()
+
         if not tcalls:
-            reply_text = (msg.get("content") or "").strip()
+            reply_text = full_content
+            if on_sentence is not None and clause_buf.strip():
+                on_sentence(clause_buf.strip())
+                emitted_any = True
             messages.append({"role": "assistant", "content": reply_text})
             break
-        messages.append(msg)
+
+        assistant_msg = {
+            "role": "assistant",
+            "content": full_content if full_content else (None if provider == "gemini" else ""),
+            "tool_calls": tcalls,
+        }
+        messages.append(assistant_msg)
         for tc in tcalls:
             fn = tc.get("function") or {}
             name = fn.get("name", "")
@@ -1680,6 +2049,8 @@ def call_flagship_turn(ctrl, api_key, model_name, messages, allow_end=True):
 
     if not reply_text:
         reply_text = "拜拜，我先回待机休息啦。" if want_end else "执行完毕啦。"
+    if on_sentence is not None and not emitted_any:
+        on_sentence(reply_text)
     return reply_text, tool_trace, want_end
 
 
@@ -1793,8 +2164,8 @@ async def run_smart_flagship_session(ctrl, api_key, stop_event, greet_text=None,
                 else:
                     silence_streak += 1
 
-                # End of utterance: 0.8s silence or max 12s speech
-                if silence_streak >= 8 or len(recording) >= 120:
+                # End of utterance: 0.5s silence (snappy!) or max 12s speech
+                if silence_streak >= 5 or len(recording) >= 120:
                     pcm_all = b"".join(recording)
                     n_frames = len(recording)
                     in_speech = False
@@ -1804,11 +2175,16 @@ async def run_smart_flagship_session(ctrl, api_key, stop_event, greet_text=None,
                     silence_streak = 0
 
                     # Ignore tiny clicks/coughs (<0.5s total including preroll)
-                    if n_frames < 7:
+                    if n_frames < 5:
                         ctrl.set_rgb(0, 200, 100)
                         continue
 
+                    t_turn = time.time()
                     ctrl.set_rgb(180, 60, 255)
+                    # Instant subtle local ack blip in background (0ms added latency)
+                    threading.Thread(
+                        target=play_local_chime, args=([(880, 0.045)], 0.11), daemon=True
+                    ).start()
                     log("User speech stopped ({:.1f}s) -> ASR".format(n_frames * 0.1))
                     wav_b64 = pcm16k_to_wav_b64(pcm_all)
                     try:
@@ -1817,6 +2193,7 @@ async def run_smart_flagship_session(ctrl, api_key, stop_event, greet_text=None,
                         log("ASR error: {}: {}".format(type(e).__name__, e))
                         ctrl.set_rgb(0, 200, 100)
                         continue
+                    t_asr = time.time() - t_turn
 
                     if not transcript or len(transcript.strip()) < 2:
                         log("ASR ignored empty/short noise: " + repr(transcript))
@@ -1834,27 +2211,34 @@ async def run_smart_flagship_session(ctrl, api_key, stop_event, greet_text=None,
                     if len(session_messages) > 21:
                         session_messages = [session_messages[0]] + session_messages[-20:]
 
+                    speaker = SentenceStreamSpeaker(api_key, stop_check=stop_requested)
                     try:
                         reply_text, _, want_end = await loop.run_in_executor(
-                            None, call_flagship_turn, ctrl, api_key, model_name, session_messages, True
+                            None,
+                            call_flagship_turn,
+                            ctrl, api_key, model_name, session_messages, True,
+                            speaker.push_sentence, stop_requested,
                         )
                     except Exception as e:
                         log("Flagship LLM error: {}: {}".format(type(e).__name__, e))
                         reply_text = "网络有点卡，我没连上大脑，请再说一次。"
                         want_end = False
+                        speaker.push_sentence(reply_text)
 
-                    log("AI ({}): {}".format(model_name, reply_text))
+                    first_audio_dt = (speaker.first_audio_ts - t_turn) if speaker.first_audio_ts else -1.0
+                    log("AI ({} | asr={:.2f}s first_audio={:.2f}s): {}".format(
+                        model_name, t_asr, first_audio_dt, reply_text
+                    ))
                     append_history("assistant", reply_text)
                     EVENT_HUB.publish("ai", {"text": reply_text})
 
-                    await loop.run_in_executor(None, stream_tts_on_robot, api_key, reply_text, stop_requested)
+                    await loop.run_in_executor(None, speaker.finish)
                     last_activity = time.time()
 
                     if want_end:
                         log("Smart flagship goodbye completed -> standby")
                         break
 
-                    # Drain any mic frames accumulated during LLM + TTS so mic starts 100% fresh
                     ctrl.set_rgb(0, 200, 100)
                     log("Speaker finished -> listening")
     except Exception as e:
@@ -1944,16 +2328,16 @@ class RuntimeBridge:
         return {"ok": True, "voice_mode": mode}
 
     def get_chat_model(self):
-        cm = self.ctrl.state.get("chat_model", CHAT_MODEL)
-        return cm if cm in AVAILABLE_CHAT_MODELS else CHAT_MODEL
+        return normalize_chat_model(self.ctrl.state.get("chat_model", CHAT_MODEL))
 
     def set_chat_model(self, model):
-        if model not in AVAILABLE_CHAT_MODELS:
+        norm = LEGACY_MODEL_ALIASES.get(str(model or "").strip(), str(model or "").strip())
+        if norm not in CHAT_MODEL_MAP:
             return {"ok": False, "error": "Unsupported chat_model: " + str(model)}
-        self.ctrl.state["chat_model"] = model
+        self.ctrl.state["chat_model"] = norm
         self.ctrl._save_state()
-        log("CONFIG chat_model -> " + model)
-        return {"ok": True, "chat_model": model}
+        log("CONFIG chat_model -> " + norm)
+        return {"ok": True, "chat_model": norm}
 
     def request_realtime_start(self):
         if self.mode in ("online_realtime", "online_flagship"):
@@ -1978,10 +2362,14 @@ class RuntimeBridge:
         st["chat_model"] = self.get_chat_model()
         st["available_voice_modes"] = list(AVAILABLE_VOICE_MODES)
         st["available_chat_models"] = list(AVAILABLE_CHAT_MODELS)
+        st["chat_model_catalog"] = CHAT_MODEL_CATALOG
         st["uptime_sec"] = int(time.time() - self.started_at)
         st["wifi"] = read_wifi_info()
         st["speaker_vol"] = int(self.ctrl.state.get("speaker_vol", 80))
         st["hass_configured"] = self.hass.is_configured()
+        gcfg = load_gemini_config()
+        st["gemini_configured"] = bool(gcfg.get("api_key"))
+        st["gemini_tunnel_ok"] = check_gemini_tunnel() if st["gemini_configured"] else False
         return st
 
     def get_memory(self):
@@ -2032,6 +2420,7 @@ class RuntimeBridge:
                 append_history("user", text)
                 EVENT_HUB.publish("user", {"text": text, "source": source})
 
+                t0 = time.time()
                 messages = [
                     {"role": "system", "content": build_system_prompt(self.ctrl)},
                     {"role": "user", "content": text},
@@ -2039,22 +2428,29 @@ class RuntimeBridge:
                 reply_text, tool_trace, _ = call_flagship_turn(
                     self.ctrl, api_key, model_name, messages, allow_end=False
                 )
-                log("AI (Web/{}): {}".format(model_name, reply_text))
+                dt = round(time.time() - t0, 2)
+                log("AI (Web/{} | {:.2f}s): {}".format(model_name, dt, reply_text))
                 append_history("assistant", reply_text)
                 EVENT_HUB.publish("ai", {"text": reply_text})
 
                 audio_b64 = None
-                if speak_robot or speak_web:
+                if speak_robot and not speak_web:
+                    threading.Thread(
+                        target=stream_tts_on_robot, args=(api_key, reply_text), daemon=True
+                    ).start()
+                elif speak_web:
                     try:
                         pcm = synthesize_speech_pcm(api_key, reply_text)
-                        if speak_web:
-                            audio_b64 = pcm24k_to_wav_b64(pcm)
+                        audio_b64 = pcm24k_to_wav_b64(pcm)
                         if speak_robot and pcm:
                             threading.Thread(target=play_pcm_on_robot, args=(pcm,), daemon=True).start()
                     except Exception as e:
                         log("Web TTS failed: " + str(e))
 
-                return {"ok": True, "reply": reply_text, "model": model_name, "tools": tool_trace, "audio_b64": audio_b64}
+                return {
+                    "ok": True, "reply": reply_text, "model": model_name,
+                    "latency_s": dt, "tools": tool_trace, "audio_b64": audio_b64,
+                }
             except Exception as e:
                 log("WEB_CHAT_ERROR: {}: {}".format(type(e).__name__, e))
                 return {"ok": False, "error": "{}: {}".format(type(e).__name__, e)}
@@ -2103,7 +2499,7 @@ async def main():
 
     if args.direct:
         api_key = load_api_key()
-        log("READY_DIRECT_V7.0 starting online conversation immediately (mode={}, model={})".format(
+        log("READY_DIRECT_V7.1 starting online conversation immediately (mode={}, model={})".format(
             bridge.get_voice_mode(), bridge.get_chat_model()
         ))
         await run_voice_session_router(
@@ -2114,9 +2510,11 @@ async def main():
         ctrl.set_rgb(0, 0, 0)
         return
 
-    log("READY_DUALMODE_V7.0 standby (Web :{} / HTTPS :{} | HASS={} | voice={} | brain={} | idle={:.0f}s)".format(
+    g_ok = bool(load_gemini_config().get("api_key")) and check_gemini_tunnel()
+    log("READY_DUALMODE_V7.1 standby (Web :{} / HTTPS :{} | HASS={} | GeminiTunnel={} | voice={} | brain={} | idle={:.0f}s)".format(
         WEB_HTTP_PORT, WEB_HTTPS_PORT,
         "ON" if HASS.is_configured() else "OFF",
+        "ON" if g_ok else "OFF",
         bridge.get_voice_mode(), bridge.get_chat_model(),
         IDLE_TIMEOUT_SEC,
     ))
