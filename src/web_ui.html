@@ -231,6 +231,35 @@
     display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
     padding: 8px 12px; border-bottom: 1px solid var(--border); background: rgba(15,23,42,.5); font-size: 12px;
   }
+  .scope-pill {
+    font-size: 11px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    border: 1px solid rgba(139,92,246,.5);
+    background: rgba(139,92,246,.16);
+    color: #ddd6fe;
+    white-space: nowrap;
+  }
+  .scope-pill.web-only {
+    border-color: rgba(148,163,184,.35);
+    background: rgba(148,163,184,.1);
+    color: #94a3b8;
+  }
+  .model-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 5px;
+    border-radius: 8px;
+    border: 1px solid rgba(139,92,246,.38);
+    background: rgba(139,92,246,.06);
+    transition: all .18s ease;
+  }
+  .model-wrap.web-only {
+    border-color: var(--border);
+    background: rgba(15,23,42,.35);
+    opacity: 0.88;
+  }
   .chk { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; color: var(--muted); }
   .chat-box {
     flex: 1;
@@ -452,28 +481,31 @@
       </div>
       <div class="chat-toolbar">
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-          <select id="selVoiceMode" onchange="saveAiSettings()" style="background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:3px 7px;font-size:12px">
-            <option value="smart_flagship">🧠 多脑旗舰语音（百炼/Gemini 任选）</option>
-            <option value="gemini_live_4">🚀 Google 隧道实时 · gemini-4-live</option>
-            <option value="gemini_live_38">⚡ Google 隧道实时 · gemini-3.8-live</option>
-            <option value="fast_realtime">⚡ 阿里百炼直连实时 · qwen3.8-omni</option>
+          <select id="selVoiceMode" onchange="saveAiSettings()" title="选择小车本体语音对话引擎" style="background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:3px 7px;font-size:12px">
+            <option value="smart_flagship">🧠 多脑旗舰语音 · 自选大脑 (~1.8-2.8s)</option>
+            <option value="gemini_live_4">🚀 Google 隧道实时 · gemini-4-live (~1.0-1.4s)</option>
+            <option value="gemini_live_38">⚡ Google 隧道实时 · gemini-3.8-live (~0.9-1.3s)</option>
+            <option value="fast_realtime">⚡ 阿里百炼直连实时 · qwen3.8-omni (~0.8-1.2s)</option>
           </select>
-          <select id="selChatModel" onchange="saveAiSettings()" style="background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:3px 7px;font-size:12px">
-            <optgroup label="阿里百炼 · 直连">
-              <option value="bailian:qwen-max">百炼直连 · qwen-max（旗舰·快）</option>
-              <option value="bailian:qwen3.5-plus">百炼直连 · qwen3.5-plus（深度）</option>
-              <option value="bailian:qwen-plus">百炼直连 · qwen-plus（均衡）</option>
-            </optgroup>
-            <optgroup label="Google AI Studio · 阿里云隧道">
-              <option value="gemini:gemini-4-helium">Google 隧道 · gemini-4-helium（4代轻量 ~1.5s）</option>
-              <option value="gemini:gemini-4-hydrogen">Google 隧道 · gemini-4-hydrogen（4代均衡 ~3.0s）</option>
-              <option value="gemini:gemini-4-neon">Google 隧道 · gemini-4-neon（4代旗舰推理 ~4.8s）</option>
-              <option value="gemini:gemini-3.5-flash">Google 隧道 · gemini-3.5-flash（3.5高速 ~0.9s）</option>
-              <option value="gemini:gemini-3.5-flash-lite">Google 隧道 · gemini-3.5-flash-lite（3.5极速 ~0.8s）</option>
-              <option value="gemini:gemini-3.8-flash">Google 隧道 · gemini-3.8-flash（3.8强推理均衡）</option>
-              <option value="gemini:gemini-3.1-pro-preview">Google 隧道 · gemini-3.1-pro-preview（3.1 Pro 深度）</option>
-            </optgroup>
-          </select>
+          <div class="model-wrap" id="modelScopeWrap" title="当前选定大脑的作用范围">
+            <span class="scope-pill" id="modelScopePill">小车+网页大脑</span>
+            <select id="selChatModel" onchange="saveAiSettings()" style="background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:3px 7px;font-size:12px">
+              <optgroup label="阿里百炼 · 直连">
+                <option value="bailian:qwen-max">百炼直连 · qwen-max（旗舰 · 默认 · ~1.5s）</option>
+                <option value="bailian:qwen3.5-plus">百炼直连 · qwen3.5-plus（深度 · 默认 · ~4.0s）</option>
+                <option value="bailian:qwen-plus">百炼直连 · qwen-plus（均衡 · 默认 · ~0.8s）</option>
+              </optgroup>
+              <optgroup label="Google AI Studio · 阿里云隧道">
+                <option value="gemini:gemini-4-helium">Google 隧道 · gemini-4-helium（4代 · minimal思考 · ~1.5s）</option>
+                <option value="gemini:gemini-4-hydrogen">Google 隧道 · gemini-4-hydrogen（4代 · low思考 · ~3.0s）</option>
+                <option value="gemini:gemini-4-neon">Google 隧道 · gemini-4-neon（4代旗舰 · low思考 · ~4.8s）</option>
+                <option value="gemini:gemini-3.5-flash">Google 隧道 · gemini-3.5-flash（3.5 · minimal思考 · ~0.9s）</option>
+                <option value="gemini:gemini-3.5-flash-lite">Google 隧道 · gemini-3.5-flash-lite（3.5极速 · minimal思考 · ~0.8s）</option>
+                <option value="gemini:gemini-3.8-flash">Google 隧道 · gemini-3.8-flash（3.8 · low思考 · ~2.4s）</option>
+                <option value="gemini:gemini-3.1-pro-preview">Google 隧道 · gemini-3.1-pro-preview（3.1 Pro · low思考 · ~5.7s）</option>
+              </optgroup>
+            </select>
+          </div>
           <label class="chk"><input type="checkbox" id="chkSpeakRobot" checked /> 🔊 小车播报</label>
           <label class="chk"><input type="checkbox" id="chkSpeakWeb" /> 💻 网页播报</label>
         </div>
@@ -513,6 +545,10 @@
           <div class="log-box" id="logBox"></div>
         </div>
         <div id="pane-memory" class="tab-pane">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;font-size:11.5px;color:var(--muted)">
+            <span id="memStats">长期记忆与跨会话记录</span>
+            <button class="btn-sm btn-warn" onclick="clearHistory()">🧹 清空近期对话记录</button>
+          </div>
           <div class="mem-list" id="memList">加载中...</div>
           <div style="display:flex;gap:8px">
             <input id="memInput" class="sim-search" style="margin:0" placeholder="添加长期记忆（如：黑茶怕吹风机）" onkeydown="if(event.key==='Enter')addFact()" />
@@ -880,6 +916,9 @@ async function loadMemory() {
   const data = await apiJson('/api/memory');
   const root = document.getElementById('memList');
   const facts = data.facts || [];
+  const hist = data.history || [];
+  const stEl = document.getElementById('memStats');
+  if (stEl) stEl.textContent = `长期事实 ${facts.length} 条 · 近期跨会话记录 ${hist.length} 条`;
   if (!facts.length) {
     root.innerHTML = '<div style="font-size:12px;color:var(--muted)">暂无长期记忆，可在聊天中说“记住...”或下方手动添加。</div>';
     return;
@@ -898,6 +937,14 @@ async function loadMemory() {
     };
     row.appendChild(del);
     root.appendChild(row);
+  }
+}
+
+async function clearHistory() {
+  const res = await apiJson('/api/memory/history', { method: 'DELETE' });
+  if (res.ok) {
+    toast(`已清空 ${res.cleared || 0} 条近期跨会话记录（长期事实保留）`);
+    loadMemory();
   }
 }
 
@@ -1003,7 +1050,33 @@ async function toggleWebMic() {
   }
 }
 
+function updateModelScopeUI() {
+  const vm = document.getElementById('selVoiceMode').value;
+  const wrap = document.getElementById('modelScopeWrap');
+  const pill = document.getElementById('modelScopePill');
+  const hint = document.getElementById('micHint');
+  const isFlagship = vm === 'smart_flagship';
+  if (isFlagship) {
+    wrap.classList.remove('web-only');
+    pill.classList.remove('web-only');
+    pill.textContent = '小车+网页大脑';
+    wrap.title = '当前选定模型同时用于「小车多脑旗舰语音」与「网页打字/语音」';
+  } else {
+    wrap.classList.add('web-only');
+    pill.classList.add('web-only');
+    pill.textContent = '仅网页打字大脑';
+    wrap.title = '小车语音当前走原生实时引擎；右侧模型依然可自由切换，专用于网页打字/网页麦测试';
+  }
+  const baseHint = (location.protocol === 'http:' && location.hostname !== 'localhost' && location.hostname !== '127.0.0.1')
+    ? 'HTTP 可打字/开小车麦；电脑麦切 HTTPS'
+    : '已就绪：支持打字/网页麦/小车麦';
+  hint.textContent = isFlagship
+    ? `${baseHint} · 小车与网页共用所选大脑`
+    : `小车走原生实时引擎 · 右侧模型仅作用于网页打字/语音`;
+}
+
 async function saveAiSettings() {
+  updateModelScopeUI();
   const vmSel = document.getElementById('selVoiceMode');
   const cmSel = document.getElementById('selChatModel');
   const voice_mode = vmSel.value;
@@ -1014,7 +1087,8 @@ async function saveAiSettings() {
   });
   if (res.ok) {
     const vmText = vmSel.options[vmSel.selectedIndex] ? vmSel.options[vmSel.selectedIndex].text : voice_mode;
-    toast(`已切换：${vmText} · 大脑 ${chat_model}`);
+    const scopeNote = voice_mode === 'smart_flagship' ? `小车+网页大脑 ${chat_model}` : `网页大脑 ${chat_model}`;
+    toast(`已切换：${vmText} · ${scopeNote}`);
   } else {
     toast('切换失败: ' + (res.error || ''));
   }
@@ -1056,6 +1130,7 @@ async function pollStatus() {
     if (s.chat_model && document.activeElement !== document.getElementById('selChatModel')) {
       document.getElementById('selChatModel').value = s.chat_model;
     }
+    updateModelScopeUI();
 
     const modeMap = {
       standby: ['待机就绪', 'ok'],
@@ -1106,10 +1181,8 @@ function connectSSE() {
     const a = document.getElementById('httpsSwitchBtn');
     a.href = 'https://' + location.hostname + ':8443/';
     a.style.display = 'inline-flex';
-    document.getElementById('micHint').textContent = '当前 HTTP：可打字/开小车麦；用电脑麦请切 HTTPS';
-  } else {
-    document.getElementById('micHint').textContent = '✅ 已就绪：支持打字、网页麦和小车麦';
   }
+  updateModelScopeUI();
 })();
 
 loadCommands();

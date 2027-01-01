@@ -310,6 +310,10 @@ def create_app(bridge):
             return jsonify(bridge.add_fact(body.get("fact", "")))
         return jsonify(bridge.remove_fact(body.get("keyword", "")))
 
+    @app.route("/api/memory/history", methods=["DELETE"])
+    def memory_history_clear():
+        return jsonify(bridge.clear_history())
+
     @app.route("/api/commands")
     def commands():
         return jsonify({"groups": build_command_catalog()})

@@ -1,26 +1,40 @@
 # 幻尔 MasterPi AI 语音视觉机械臂小车 · 用户手册
 
-> **当前版本**：`v2.2`（对应主程序 `assistant.py v7.2` 多供应商 + Google Live 原生实时语音引擎 + `hass_client.py` + `web_console.py` + `offline_commands.py`）  
-> **最后更新**：2026-12-31  
-> **维护约定**：后续每次新增或调整对话、离线口令、视觉、机械臂、底盘或唤醒功能时，同步迭代本手册与树莓派副本 `/home/pi/masterpi_voice/USER_MANUAL.md`。
+> **当前版本**：`v2.3`（对应主程序 `assistant.py v7.3` + `hass_client.py v2.1` + `web_console.py` + `web_ui.html` + `offline_commands.py`）  
+> **最后更新**：2027-01-01  
+> **维护约定**：后续每次新增或调整对话引擎、模型清单、离线口令、视觉、机械臂、底盘、HASS 或网页功能时，**同步更新顶部架构流程图、模型/模式对照表、版本迭代日志**，并保持本手册、Artifact 与树莓派副本 `/home/pi/masterpi_voice/USER_MANUAL.md` 三端一致。
 
 ---
 
-## 1. 系统概览与双模式架构
+## 1. 系统概览与全景架构（v2.3）
 
-你的 MasterPi 采用 **在线 AI 大模型 + 纯离线 100 条语音直控** 的双模式融合架构：平时 **0 费用待机**，断网也能直接通过 WonderEcho 语音控制底盘、机械臂、灯光、拍照与原厂视觉玩法；需要自由聊天、看图理解或复合指挥时，喊一句 **“茉莉黑茶 → 你好”** 秒切阿里百炼实时全模态大模型（昵称 **小幻**）。
+你的 MasterPi 采用 **纯离线 100 条语音直控 + 四档多供应商在线语音引擎 + Home Assistant 全屋智能家居 + Omni-Console 网页聚合控制台** 的一体化架构：平时 **0 费用待机**，断网也能通过 WonderEcho 控制底盘、机械臂、灯光、拍照与原厂视觉玩法；需要自然对话、看图巡检或控全屋设备时，喊一句 **“茉莉黑茶 → 你好”** 或打开网页控制台即可无缝切换 **阿里百炼直连** 与 **Google AI Studio（阿里云独立加密隧道）**。
 
 ```mermaid
-flowchart LR
-    U["主人语音"] --> WE["WonderEcho 离线模块<br/>I2C 0x34 · 0 CPU待机"]
-    WE -->|"0x09 停止/停下"| STOP["全局离线硬急停<br/>刹停四轮 + 停动作/玩法 + 退待机"]
-    WE -->|"0x1A 你好 / 0xB2 动作二十八"| AI["联网模式 · 阿里百炼 Realtime<br/>qwen3.8-omni-flash-realtime<br/>连续对话 + 双层记忆 + 真实视觉"]
-    WE -->|"其余 96 个指令码 (97条词)"| OFF["纯离线本地秒执行 (0费用/断网可用)<br/>offline_commands.py"]
-    MIC["微雪 USB TO AUDIO<br/>16kHz 麦 + 24kHz 喇叭"] <--> AI
-    AI --> CTRL["统一硬件与安全护栏层<br/>轮子锁 · 超声波防撞 · 低压保护 · I2C 0x7A"]
-    OFF --> CTRL
-    CTRL --> ARM["5 自由度机械臂 & 摄像头拍照"]
-    CTRL --> CAR["麦克纳姆轮底盘 & RGB 灯 & 原厂视觉"]
+flowchart TB
+    U["主人语音（小车本体）"] --> WE["WonderEcho 离线模块<br/>I2C 0x34 · 0 CPU 待机"]
+    WEB["电脑 / 手机浏览器<br/>Omni-Console HTTP :8090 / HTTPS :8443<br/>多摄像头 HUD · 打字/网页麦 · 离线模拟器"] --> CORE
+
+    WE -->|"0x09 停下/停止"| STOP["全局离线硬急停<br/>刹停四轮 + 停动作 + 退待机"]
+    WE -->|"其余 96 码 (97条词)"| OFF["纯离线本地秒执行 (0费用)<br/>offline_commands.py"]
+    WE -->|"0x1A 你好 / 0xB2 动作二十八"| ROUTER["四档在线语音引擎路由<br/>assistant.py v7.3 + SPEAKER_GATE 防回声"]
+
+    MIC["微雪 USB TO AUDIO<br/>16kHz 麦 + 24kHz 喇叭"] <--> ROUTER
+
+    ROUTER -->|"① 多脑旗舰 (0.5s VAD + 抢跑TTS)"| MULTI["10 款多供应商大脑<br/>Keep-Alive 流式 + 工具调用"]
+    ROUTER -->|"②③ Google 隧道实时"| GLIVE["Google Live WebSocket<br/>gemini-4-live / gemini-3.8-live"]
+    ROUTER -->|"④ 阿里百炼直连实时"| QLIVE["百炼 Realtime WebSocket<br/>qwen3.8-omni-flash-realtime"]
+
+    MULTI -->|"直连"| BAILIAN["阿里百炼<br/>qwen-max / qwen3.5-plus / qwen-plus<br/>+ qwen3.5-omni-flash 视觉/ASR/TTS"]
+    MULTI -->|"SSH 加密隧道 127.0.0.1:18443"| TUN["阿里云 ghtunnel (7×24 独立)"]
+    GLIVE -->|"SSH 加密隧道 127.0.0.1:18443"| TUN
+    TUN --> GOOGLE["Google AI Studio<br/>Gemini 4 (helium/hydrogen/neon)<br/>Gemini 3.5 / 3.8 / 3.1 Pro / Live"]
+
+    ROUTER --> CORE["统一工具调度 · 双层记忆 (memory.json) · 安全护栏<br/>在线/离线共享轮子锁 · 超声波防撞 · 低压保护"]
+    OFF --> CORE
+    CORE --> ARM["5 自由度机械臂 (I2C 0x7A) & 板载摄像头 (:8080)"]
+    CORE --> CAR["麦克纳姆轮底盘 (:9030 RPC) & 超声波 RGB (0x77)"]
+    CORE --> HASS["Home Assistant 我的家 (:8123)<br/>全屋开关/灯/家电 + 多摄像头实时巡检"]
 ```
 
 ### 核心硬件清单
@@ -43,15 +57,39 @@ flowchart LR
 - 喊完 **“茉莉黑茶”**（回“我在”）后，直接说出 **第 4 节** 中的任意离线口令（如 *“前进”*、*“亮红灯”*、*“招招手”*、*“执行动作一”*、*“执行动作二十一”*），树莓派立刻本地执行，**不消耗任何大模型额度**。
 - 任意动作执行中，喊 **“停下”**（`0x09`）即可毫秒级打断并刹停。
 
-### 2.2 模式二：联网 AI 多供应商语音引擎（v2.2 升级）
-1. 喊 **“茉莉黑茶”** → 等回 **“我在”** → 紧接着说 **“你好”**（或备用入口 **“执行动作二十八”**，也可在网页右上角一键触发）。
-2. 支持 **四档语音引擎 + 10 款多供应商大脑热切换**（网页聊天栏顶部随时一键切换并持久化保存在 `state.json`，明确区分直连与隧道接入方式）：
-   - **🧠 多脑旗舰语音（默认，`smart_flagship`）**：本地自适应 RMS VAD 断句（`0.5s` 静默极速触发 + 停口即播 `45ms` 轻快确认音）→ Keep-Alive `qwen3.5-omni-flash` 家庭词强化 ASR → **流式多供应商旗舰大脑** + 工具调用 → **首句抢跑流式 `Tina` TTS**（无需等整段生成完即开播）。可选大脑明确区分接入路径：
-     - **阿里百炼 · 直连**：`bailian:qwen-max`（旗舰·快，默认）、`bailian:qwen3.5-plus`（深度）、`bailian:qwen-plus`（均衡）；
-     - **Google AI Studio · 阿里云隧道**（通过 `masterpi-gemini-tunnel.service` 加密直连，不依赖 Mac）：`gemini:gemini-4-helium`（4代轻量高速 ~1.5s）、`gemini:gemini-4-hydrogen`（4代均衡 ~3.0s）、`gemini:gemini-4-neon`（4代顶级推理 ~4.8s）、`gemini:gemini-3.5-flash`（3.5高速 ~0.9s）、`gemini:gemini-3.5-flash-lite`（3.5极速 ~0.8s）、`gemini:gemini-3.8-flash`（3.8强推理均衡）、`gemini:gemini-3.1-pro-preview`（3.1 Pro 深度）。
-   - **🚀 Google 隧道实时 · `gemini-4-live`（`gemini_live_4`） / `gemini-3.8-live`（`gemini_live_38`）**：经阿里云加密隧道直连 Google 原生 `BidiGenerateContent` WebSocket，16kHz 麦直推 + 24kHz 原生语音直出 + 全套 13 项机器人/视觉/HASS 工具调用 + 半双工防回声门控 + 断线自动重连，兼得 4 代智商与 ~1s 级端到端延迟。
-   - **⚡ 阿里百炼直连实时 · `qwen3.8-omni`（`fast_realtime`）**：直连百炼 `qwen3.8-omni-flash-realtime` 端到端低延迟 WebSocket（已配全局扬声器静音互斥门控 `SPEAKER_GATE` + `0.85s` 余音冷却）。
-3. **退出回待机**：说 **“拜拜 / 再见 / 去休息吧”**（说完道别优雅退出），或连续 **90 秒**无人说话（纯本地播放两声轻柔下降休眠提示音，0 网络依赖秒回待机；可通过环境变量 `MASTERPI_IDLE_TIMEOUT_SEC` 调整时长），或喊离线急停 **“停下”**。
+### 2.2 模式二：联网 AI 四档语音引擎与 10 款多供应商大脑（v2.3 完整指南）
+1. **唤醒入口**：喊 **“茉莉黑茶”** → 等回 **“我在”** → 紧接着说 **“你好”**（或备用入口 **“执行动作二十八”**，也可在网页右上角一键触发）。
+2. **退出回待机**：说 **“拜拜 / 再见 / 退出 / 去休息吧”**（说完道别优雅退出），或连续 **90 秒**无人说话（纯本地播放两声轻柔下降休眠提示音，0 网络依赖秒回待机；可通过环境变量 `MASTERPI_IDLE_TIMEOUT_SEC` 调整时长），或喊离线急停 **“停下”**。
+
+#### 四档小车语音引擎定位与核心区别（网页左侧下拉框）
+
+| 模式（含参考延迟） | 底层架构 & 网络路径 | 一句话定位 | 智商 / 工具精准度 | 适合场景 |
+|---|---|---|---|---|
+| **🧠 多脑旗舰语音 · 自选大脑**<br>（`smart_flagship` · `~1.8–2.8s`） | 本地 `0.5s` VAD → 百炼家庭词 ASR → **右侧自选 10 款大脑** → 首句抢跑流式 `Tina` TTS | **最聪明、家庭词最准、弱网最稳**（静默 0 流量，可任意搭 `gemini-4-helium/neon` 或 `qwen-max`） | ⭐⭐⭐⭐⭐<br>（最强推理大脑 + 家庭专有词表） | 控家里 HASS 设备、查特定摄像头（如“小茱窝”）、复杂多步任务 |
+| **🚀 Google 隧道实时 · `gemini-4-live`**<br>（`gemini_live_4` · `~1.0–1.4s`） | 端到端原生音频 WebSocket（16kHz 麦直推 → 24kHz 原生语音直出 + 全套 14 项工具），**经阿里云隧道** | **综合体验首选：4 代高智商 + 秒回**（省去 ASR/TTS 接力，含工具调用首帧实测 `1.4s`） | ⭐⭐⭐⭐☆<br>（4 代原生语音，理解远强于阿里实时） | **日常主力语音对话**，兼顾自然聊天与小车/家居控制 |
+| **⚡ Google 隧道实时 · `gemini-3.8-live`**<br>（`gemini_live_38` · `~0.9–1.3s`） | 同上（端到端 WebSocket，**经阿里云隧道**），换用轻量 3.8 Live | **Google 实时轻量版 / 限流备胎**（协议与功能同 `4-live`，更轻更省额度，智商略低一档） | ⭐⭐⭐⭐<br>（常规控制足够，复杂指令略逊 4 代） | 高频闲聊省额度，或 `gemini-4-live` 触发配额限流时秒切 |
+| **⚡ 阿里百炼直连实时 · `qwen3.8-omni`**<br>（`fast_realtime` · `~0.8–1.2s`） | 端到端原生音频 WebSocket，**国内直连百炼**（不走隧道） | **国内直连极速兜底 + 中文音色最地道**（隧道维护/异常时也能秒用，但复杂推理偏弱） | ⭐⭐⭐<br>（简单指令快，多步/复杂易犯迷糊） | 海外隧道不通时应急，或只想要纯正中文 `Tina` 极速闲聊 |
+
+#### 左侧「语音模式」与右侧「大脑模型」的配合关系
+- **左侧选第 1 项（🧠 多脑旗舰语音）时**：右侧标签显示 **`小车+网页大脑`**（高亮）——小车语音和网页打字/语音**共用**右侧所选的 10 款大脑之一。
+- **左侧选第 2 / 3 / 4 项（端到端实时）时**：右侧标签自动切换为 **`仅网页打字大脑`**（柔和样式，依然可自由选择、无歧义）——小车语音直接跑对应原生 Live 模型，右侧所选模型仅作用于**网页打字 / 网页麦克风**测试。
+
+#### 10 款多供应商大脑配置明细（思考强度与参考延迟 · 网页右侧下拉框）
+
+| 接入路径分组 | 模型 ID | 思考强度（`reasoning_effort`） | 参考延迟（热连接） | 定位说明 |
+|---|---|---|---|---|
+| **阿里百炼 · 直连** | `bailian:qwen-max` | 默认（直连非深度思考） | `~1.5s` | 国内直连旗舰主力，稳定快速 |
+| **阿里百炼 · 直连** | `bailian:qwen3.5-plus` | 默认（深度思考） | `~4.0s` | 国内直连深度推理 |
+| **阿里百炼 · 直连** | `bailian:qwen-plus` | 默认（均衡） | `~0.8s` | 国内直连极速均衡 |
+| **Google AI Studio · 阿里云隧道** | `gemini:gemini-4-helium` | `minimal` | `~1.5s` | **4 代轻量高速主力**，兼顾 4 代智商与流畅度 |
+| **Google AI Studio · 阿里云隧道** | `gemini:gemini-4-hydrogen` | `low` | `~3.0s` | 4 代均衡版（该模型不支持 `minimal`） |
+| **Google AI Studio · 阿里云隧道** | `gemini:gemini-4-neon` | `low` | `~4.8s` | **4 代旗舰深度推理**，适合网页深聊或复杂规划 |
+| **Google AI Studio · 阿里云隧道** | `gemini:gemini-3.5-flash` | `minimal` | `~0.9s` | 3.5 高速旗舰，极低首字延迟 |
+| **Google AI Studio · 阿里云隧道** | `gemini:gemini-3.5-flash-lite` | `minimal` | `~0.8s` | 3.5 超轻极速，单轮对话近 1 秒内 |
+| **Google AI Studio · 阿里云隧道** | `gemini:gemini-3.8-flash` | `low` | `~2.4s` | 3.8 强推理均衡版（不支持 `minimal`） |
+| **Google AI Studio · 阿里云隧道** | `gemini:gemini-3.1-pro-preview` | `low` | `~5.7s` | 3.1 Pro 深度推理备选 |
+
+> **日常选型速查**：日常玩小车首选 **`🚀 Google 隧道实时 · gemini-4-live`**（快且聪明）；频繁控家里生僻名设备/摄像头切 **`🧠 多脑旗舰语音`** + `gemini-4-helium`（或 `bailian:qwen-max`）；海外隧道不通时切 **`⚡ 阿里百炼直连实时`** 或 **`bailian:qwen-max`**。
 
 ### 2.3 网页控制台（MasterPi Omni-Console · v1.4 新增）
 不用再反复 SSH 查日志或凑近喊唤醒词，同局域网的电脑/手机浏览器直接打开即可实时看图传、打字/语音测 AI、操控底盘机械臂、模拟 100 条离线口令并看实时日志：
@@ -76,7 +114,8 @@ flowchart LR
 
 进入在线连续对话后，直接用自然口语聊天或指挥小幻即可：
 
-### 3.1 底盘移动与避障（受共享轮子锁保护）
+### 3.1 底盘移动与避障（支持在线 + 离线共享轮子锁）
+- **在线语音解锁/锁定轮子（`set_wheel_lock` · v2.3 新增）**：可直接用口语或网页打字说 *“帮我把轮子解锁”* / *“把轮子锁上”*（与离线口令动作二十六/二十七共享 `state.json` 持久化状态，绿灯闪 2 下解锁 / 红灯闪 2 下锁定）。
 - **直行前进**（`move_chassis(forward)`）：*“往前走 50 厘米”*（单次 `10–200 cm`，前方 `≤ 36 cm` 自动刹停）
 - **自动避障前进**（`avoid_forward`）：*“往前走 1 米，注意避开障碍物”*（遇障左右扫描 + 麦轮横移绕开）
 - **后退 / 左右横移**（`backward` / `strafe_left` / `strafe_right`）：*“往后退 30 厘米”* / *“往左横移 40 厘米”*
@@ -244,6 +283,7 @@ ssh pi@192.168.31.210 '/sbin/iwconfig wlan0 | grep -iE "Power Management|Signal"
 
 | 版本 | 日期 | 变更摘要 |
 |---|---|---|
+| **v2.3** | 2027-01-01 | 升级至 **`assistant.py v7.3` + `hass_client.py v2.1` + `web_ui.html`**（根治 Gemini Live 自回声与断连 + 在线锁/解锁轮 + 真实运行自知 + 网页 UI 消歧 + 架构图焕新）：① **根治实时模式“录到自己说话”的自回声 Bug**：重写 `SmoothAudioPlayer` 引入递增轮次序号与全局 `SPEAKER_GATE` 强绑定（彻底消除前一句排空误解除后一句静音的竞态，排空/冷却调至 `0.42s / 1.10s`），并在 Gemini Live 开播切静音瞬间发送 `realtimeInput.audioStreamEnd=true` 清空云端缓冲；② **消除 Gemini Live 偶发 `keepalive ping timeout` 断连**：WebSocket 保活放宽至 `ping_interval=30 / ping_timeout=45`，同时隧道服务新增 `StartLimitIntervalSec=0` 避免开机等 Wi-Fi 撞 systemd 重启限流；③ 新增 **`set_wheel_lock`** 工具，支持在线语音/网页直接解锁与锁定轮子；④ `build_system_prompt` 动态注入当前真实语音引擎、模型名、接入路径与真实思考强度（彻底杜绝问思考强度时瞎编参数）；⑤ 优化 `hass_list_devices` 按可控家居优先级排序并过滤 `iPhone Focus` / 指示灯噪声，网页记忆面板新增「🧹 清空近期对话记录」按钮；⑥ 网页左侧模式框补齐参考延迟、右侧模型框补齐思考强度与参考延迟并增加优雅动态作用域胶囊（`小车+网页大脑` ↔ `仅网页打字大脑`），全面重绘手册与 README 顶部架构流程图并写入完整选型对比表。 |
 | **v2.2** | 2026-12-31 | 升级至 **`assistant.py v7.2` + `web_ui.html`**（Gemini 4 全系大脑 + Google Live 原生实时语音引擎）：① 在 Google AI Studio 隧道分组下新增 **Gemini 4 系列**大脑：`gemini-4-helium`（`minimal` 档首字 `1.48s`）、`gemini-4-hydrogen`（`low` 档 `3.02s`）、`gemini-4-neon`（`low` 档 `4.78s` 顶级推理）；② 新增 **Google 原生 Live 实时语音引擎**（`gemini_live_4` / `gemini_live_38`，直连 `BidiGenerateContent` WebSocket 走现有阿里云加密隧道 `127.0.0.1:18443`）：自动转换全套 13 项工具为 Gemini Protobuf Schema、16kHz 麦直推 + 24kHz 原生语音直出（含工具调用首帧音频实测 `1.40s`）、完整复用 `SPEAKER_GATE` 半双工防回声门控、双层记忆、90s 本地休眠提示音与断线自动重连；③ 网页控制台语音模式下拉框明确区分四档引擎与各自接入路径。 |
 | **v2.1** | 2026-12-31 | 升级至 **`assistant.py v7.1` + `offline_commands.py` + `masterpi-gemini-tunnel.service`**（海外 Google AI Studio 接入 + 旗舰语音全链路提速 + 灯色状态修复）：① 复用阿里云轻量机加固 `ghtunnel` 账号搭建独立 `masterpi-gemini-tunnel.service`（`127.0.0.1:18443` 加密端口转发，不依赖 Mac 开机），在网页模型选择器中明确分组区分 **阿里百炼 · 直连**（`qwen-max` / `qwen3.5-plus` / `qwen-plus`）与 **Google AI Studio · 阿里云隧道**（`gemini-3.5-flash` / `gemini-3.5-flash-lite` / `gemini-3.8-flash` / `gemini-3.1-pro-preview`，完整兼容 Gemini 3 工具调用 `thought_signature`），并新增顶部隧道健康与当前灯色徽章；② 全链路提速旗舰模式：内置线程安全 `KeepAliveHTTPSPool` 复用 TLS 连接、LLM 开启流式输出 + `SentenceStreamSpeaker` 首句抢跑连续 `paplay` 播报、VAD 静音尾长由 `0.8s` 缩至 `0.5s` 并加 `45ms` 无延迟确认提示音、精简提示词字数；③ 修复 `OfflineController.set_rgb()` 未记录当前 RGB 值导致 `get_robot_status()` 无法如实报出当前灯色的 Bug。 |
 | **v2.0** | 2026-12-25 | 升级至 **`assistant.py v7.0` + `hass_client.py v2.0`**（双脑旗舰语音 + 彻底防自回声 + 摄像头精准同音容错）：① 新增**高智商旗舰语音模式（默认，`smart_flagship`）**：本地自适应 RMS VAD（静默零流量）→ `qwen3.5-omni-flash` 家庭词强化 ASR → 旗舰大脑 **`qwen-max`**（实测 `0.75s`，可选 `qwen3.5-plus`/`qwen-plus`）→ 流式 `Tina` TTS 边下边播，同时保留 **⚡ 极速实时模式（`fast_realtime`）**，网页控制台支持一键切换并持久化；② 新增全局扬声器静音互斥门控 **`SPEAKER_GATE`** + `0.25s` 声卡排空 + `0.85s` 冷却，彻底根治网页播报串入实时麦与吞尾字回声；③ 升级 `hass_client.py`：移除找不到摄像头时静默回退第 1 个摄像头的坑，支持 `小猪窝 ↔ 小茱窝` 等同音匹配、同设备 `camera_control` 报 `500` 时自动切换可用 `motion_event` 实体，并向系统提示词动态注入 HASS 实时摄像头与设备清单。 |

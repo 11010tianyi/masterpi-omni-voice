@@ -145,11 +145,17 @@ class HassClient:
             item["brightness_pct"] = int(round(attrs["brightness"] * 100.0 / 255.0))
         return item
 
-    def list_entities(self, domain=None, keyword=None, only_available=True, limit=40):
+    def list_entities(self, domain=None, keyword=None, only_available=True, limit=45):
         states = self.get_states()
         kw_raw = (keyword or "").strip().lower()
         kw_norm = normalize_query(kw_raw)
         dom_filter = (domain or "").strip().lower()
+        domain_prio = {
+            "switch": 0, "light": 1, "climate": 2, "fan": 3, "cover": 4,
+            "media_player": 5, "camera": 6, "vacuum": 7, "humidifier": 8,
+            "lock": 9, "water_heater": 10, "sensor": 11, "binary_sensor": 12,
+        }
+        noisy_tokens = ("指示灯", "勿扰", "focus", "kiosk mode", "wan 状态", "bridge connection")
         results = []
         for s in states:
             item = self._format_entity(s)
@@ -159,13 +165,18 @@ class HassClient:
                 continue
             if only_available and not item["available"]:
                 continue
+            hay = (item["entity_id"] + " " + item["name"]).lower()
+            if not dom_filter and not kw_raw:
+                if any(tok in hay for tok in noisy_tokens):
+                    continue
+                if item["domain"] == "button":
+                    continue
             if kw_raw:
-                hay = (item["entity_id"] + " " + item["name"]).lower()
                 hay_norm = normalize_query(hay)
                 if kw_raw not in hay and kw_norm not in hay_norm:
                     continue
             results.append(item)
-        results.sort(key=lambda x: (0 if x["available"] else 1, x["domain"], x["name"]))
+        results.sort(key=lambda x: (0 if x["available"] else 1, domain_prio.get(x["domain"], 20), x["name"]))
         return results[:limit]
 
     def get_summary(self):

@@ -1,6 +1,6 @@
 # MasterPi-OmniVoice
 
-**幻尔 MasterPi 树莓派机械臂小车的多供应商双模式 AI 语音视觉控制框架（v2.2）**——融合 **WonderEcho 100 条纯离线语音直控**、**多供应商旗舰大脑（阿里百炼直连 Qwen + Google AI Studio 经加密 SSH 隧道接入 Gemini 4 / 3）**、**Google Live 原生端到端实时语音（`gemini-4-live` / `gemini-3.8-live`）**、**Home Assistant 全屋智能家居与多摄像头联动** 及 **Omni-Console 网页聚合控制台**，专为无硬件 AEC 的低成本 USB 声卡（如微雪 `USB TO AUDIO`）与 32 位 Raspbian 树莓派 4B 深度优化。
+**幻尔 MasterPi 树莓派机械臂小车的多供应商双模式 AI 语音视觉控制框架（v2.3）**——融合 **WonderEcho 100 条纯离线语音直控**、**多供应商旗舰大脑（阿里百炼直连 Qwen + Google AI Studio 经加密 SSH 隧道接入 Gemini 4 / 3）**、**Google Live 原生端到端实时语音（`gemini-4-live` / `gemini-3.8-live`）**、**Home Assistant 全屋智能家居与多摄像头联动** 及 **Omni-Console 网页聚合控制台**，专为无硬件 AEC 的低成本 USB 声卡（如微雪 `USB TO AUDIO`）与 32 位 Raspbian 树莓派 4B 深度优化。
 
 ---
 
@@ -32,17 +32,20 @@
 ## 系统架构
 
 ```mermaid
-flowchart LR
-    U["主人语音"] --> WE["WonderEcho 离线模块<br/>I2C 0x34 · 0 CPU待机"]
-    WE -->|"0x09 停止/停下"| STOP["全局离线硬急停<br/>刹停四轮 + 停动作 + 退待机"]
-    WE -->|"0x1A 你好 / 0xB2 动作二十八"| AI["联网模式 · 阿里百炼<br/>qwen3.8-omni-flash-realtime"]
+flowchart TB
+    U["主人语音（小车本体）"] --> WE["WonderEcho 离线模块<br/>I2C 0x34 · 0 CPU 待机"]
+    WEB["Omni-Console 网页控制台<br/>HTTP :8090 / HTTPS :8443"] --> CTRL
+    WE -->|"0x09 停下/停止"| STOP["全局离线硬急停<br/>刹停四轮 + 停动作 + 退待机"]
     WE -->|"其余 96 个指令码"| OFF["纯离线本地秒执行<br/>offline_commands.py"]
+    WE -->|"0x1A 你好 / 0xB2 动作二十八"| AI["四档在线语音引擎<br/>多脑旗舰 / Google Live / 百炼实时<br/>+ 轮次化 SPEAKER_GATE 防回声"]
     MIC["微雪 USB TO AUDIO<br/>16kHz 麦 + 24kHz 喇叭"] <--> AI
-    AI -->|"按需 640×480 拍照"| VL["阿里百炼视觉<br/>qwen3.5-omni-flash"]
-    AI --> CTRL["统一硬件与安全护栏层"]
+    AI -->|"直连"| BAILIAN["阿里百炼 (Qwen Max/Plus + Omni 视觉/TTS)"]
+    AI -->|"阿里云加密隧道 :18443"| GOOGLE["Google AI Studio (Gemini 4/3 + Live)"]
+    AI --> CTRL["统一工具调度 · 双层记忆 · 安全护栏"]
     OFF --> CTRL
-    CTRL --> ARM["5 自由度机械臂 (I2C 0x7A)"]
-    CTRL --> CAR["麦克纳姆轮底盘 (9030 RPC) & 超声波 (0x77)"]
+    CTRL --> ARM["5 自由度机械臂 (I2C 0x7A) & 摄像头 (:8080)"]
+    CTRL --> CAR["麦克纳姆轮底盘 (:9030 RPC) & 超声波 RGB (0x77)"]
+    CTRL --> HASS["Home Assistant 全屋智能家居与多摄像头"]
 ```
 
 ---
@@ -98,8 +101,8 @@ MASTERPI_HOST=pi@192.168.31.210 ./scripts/install_service.sh
 ```text
 masterpi-omni-voice/
 ├── src/
-│   ├── assistant.py           # v7.2 双模式主程序（Keep-Alive 连接池 + Gemini 4/3 多脑流式 + Google Live WebSocket + SPEAKER_GATE + HASS）
-│   ├── hass_client.py         # Home Assistant REST 客户端（同音/多实体容错匹配 + 摄像头抓拍/流代理 + 提示词注入）
+│   ├── assistant.py           # v7.3 双模式主程序（Keep-Alive + Gemini 4/3 多脑流式 + Google Live + 轮次防回声 + 在线锁轮 + 自知身份）
+│   ├── hass_client.py         # v2.1 Home Assistant 客户端（优先可控家居过滤 + 同音/多实体容错匹配 + 摄像头抓拍/流代理）
 │   ├── web_console.py         # MasterPi Omni-Console 后端（HTTP :8090 / HTTPS :8443、模式/模型切换、HASS API、SSE）
 │   ├── web_ui.html            # 零外部依赖深色控制台前端（多摄像头 HUD + 分组多供应商切换 + 隧道/灯色徽章 + HASS + 离线口令）
 │   └── offline_commands.py    # 全部 100 条 WonderEcho 离线命令词引擎（含完整 6 幕 2 分钟独舞与 RGB 灯色状态追踪）

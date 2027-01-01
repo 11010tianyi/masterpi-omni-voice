@@ -1,14 +1,14 @@
 #!/usr/bin/python3
 # -*- coding: utf-8 -*-
 """
-MasterPi Dual-Mode Offline + Multi-Provider Dual-Brain & Live AI Assistant + Omni-Console + HASS (v7.2 / Manual v2.2)
+MasterPi Dual-Mode Offline + Multi-Provider Dual-Brain & Live AI Assistant + Omni-Console + HASS (v7.3 / Manual v2.3)
 Online Voice Modes (switchable live via Web Console & persisted in state.json):
   - smart_flagship (default): Local adaptive RMS VAD (0.5s tail) -> Keep-Alive ASR -> Streaming Multi-Provider LLM
     (Alibaba Bailian Direct: qwen-max / qwen3.5-plus / qwen-plus | Google AI Studio via Aliyun Tunnel: gemini-4-helium /
     gemini-4-hydrogen / gemini-4-neon / gemini-3.5-flash / gemini-3.5-flash-lite / gemini-3.8-flash / gemini-3.1-pro-preview)
     -> Early Sentence-Chunked Streaming Tina TTS.
   - gemini_live_4 / gemini_live_38: End-to-end Google Live WebSocket (gemini-4-live / gemini-3.8-live) via Aliyun tunnel
-    (16kHz PCM -> 24kHz native voice + all 13 tools + half-duplex SPEAKER_GATE anti-echo + auto-reconnect).
+    (16kHz PCM -> 24kHz native voice + all 14 tools + utterance-sequenced SPEAKER_GATE anti-echo + auto-reconnect).
   - fast_realtime: Alibaba Bailian direct qwen3.8-omni-flash-realtime WebSocket with global echo-mute mutex & auto-reconnect.
 """
 import argparse
@@ -58,16 +58,16 @@ REALTIME_MODEL = "qwen3.8-omni-flash-realtime"
 VISION_MODEL = "qwen3.5-omni-flash"
 CHAT_MODEL = "bailian:qwen-max"
 CHAT_MODEL_CATALOG = [
-    {"id": "bailian:qwen-max", "provider": "bailian", "model": "qwen-max", "access": "阿里百炼 · 直连", "label": "qwen-max（旗舰·快）"},
-    {"id": "bailian:qwen3.5-plus", "provider": "bailian", "model": "qwen3.5-plus", "access": "阿里百炼 · 直连", "label": "qwen3.5-plus（深度）"},
-    {"id": "bailian:qwen-plus", "provider": "bailian", "model": "qwen-plus", "access": "阿里百炼 · 直连", "label": "qwen-plus（均衡）"},
-    {"id": "gemini:gemini-4-helium", "provider": "gemini", "model": "gemini-4-helium", "effort": "minimal", "access": "Google AI Studio · 阿里云隧道", "label": "gemini-4-helium（4代轻量高速 ~1.5s）"},
-    {"id": "gemini:gemini-4-hydrogen", "provider": "gemini", "model": "gemini-4-hydrogen", "effort": "low", "access": "Google AI Studio · 阿里云隧道", "label": "gemini-4-hydrogen（4代均衡 ~3.0s）"},
-    {"id": "gemini:gemini-4-neon", "provider": "gemini", "model": "gemini-4-neon", "effort": "low", "access": "Google AI Studio · 阿里云隧道", "label": "gemini-4-neon（4代顶级推理 ~4.8s）"},
-    {"id": "gemini:gemini-3.5-flash", "provider": "gemini", "model": "gemini-3.5-flash", "effort": "minimal", "access": "Google AI Studio · 阿里云隧道", "label": "gemini-3.5-flash（3.5高速 ~0.9s）"},
-    {"id": "gemini:gemini-3.5-flash-lite", "provider": "gemini", "model": "gemini-3.5-flash-lite", "effort": "minimal", "access": "Google AI Studio · 阿里云隧道", "label": "gemini-3.5-flash-lite（3.5极速 ~0.8s）"},
-    {"id": "gemini:gemini-3.8-flash", "provider": "gemini", "model": "gemini-3.8-flash", "effort": "low", "access": "Google AI Studio · 阿里云隧道", "label": "gemini-3.8-flash（3.8强推理均衡）"},
-    {"id": "gemini:gemini-3.1-pro-preview", "provider": "gemini", "model": "gemini-3.1-pro-preview", "effort": "low", "access": "Google AI Studio · 阿里云隧道", "label": "gemini-3.1-pro-preview（3.1 Pro 深度）"},
+    {"id": "bailian:qwen-max", "provider": "bailian", "model": "qwen-max", "effort": "默认（直连非深度思考）", "latency": "~1.5s", "access": "阿里百炼 · 直连", "label": "qwen-max（旗舰 · ~1.5s）"},
+    {"id": "bailian:qwen3.5-plus", "provider": "bailian", "model": "qwen3.5-plus", "effort": "默认（深度思考）", "latency": "~4.0s", "access": "阿里百炼 · 直连", "label": "qwen3.5-plus（深度 · ~4.0s）"},
+    {"id": "bailian:qwen-plus", "provider": "bailian", "model": "qwen-plus", "effort": "默认（均衡）", "latency": "~0.8s", "access": "阿里百炼 · 直连", "label": "qwen-plus（均衡 · ~0.8s）"},
+    {"id": "gemini:gemini-4-helium", "provider": "gemini", "model": "gemini-4-helium", "effort": "minimal", "latency": "~1.5s", "access": "Google AI Studio · 阿里云隧道", "label": "gemini-4-helium（4代 · minimal思考 · ~1.5s）"},
+    {"id": "gemini:gemini-4-hydrogen", "provider": "gemini", "model": "gemini-4-hydrogen", "effort": "low", "latency": "~3.0s", "access": "Google AI Studio · 阿里云隧道", "label": "gemini-4-hydrogen（4代 · low思考 · ~3.0s）"},
+    {"id": "gemini:gemini-4-neon", "provider": "gemini", "model": "gemini-4-neon", "effort": "low", "latency": "~4.8s", "access": "Google AI Studio · 阿里云隧道", "label": "gemini-4-neon（4代旗舰 · low思考 · ~4.8s）"},
+    {"id": "gemini:gemini-3.5-flash", "provider": "gemini", "model": "gemini-3.5-flash", "effort": "minimal", "latency": "~0.9s", "access": "Google AI Studio · 阿里云隧道", "label": "gemini-3.5-flash（3.5 · minimal思考 · ~0.9s）"},
+    {"id": "gemini:gemini-3.5-flash-lite", "provider": "gemini", "model": "gemini-3.5-flash-lite", "effort": "minimal", "latency": "~0.8s", "access": "Google AI Studio · 阿里云隧道", "label": "gemini-3.5-flash-lite（3.5极速 · minimal思考 · ~0.8s）"},
+    {"id": "gemini:gemini-3.8-flash", "provider": "gemini", "model": "gemini-3.8-flash", "effort": "low", "latency": "~2.4s", "access": "Google AI Studio · 阿里云隧道", "label": "gemini-3.8-flash（3.8 · low思考 · ~2.4s）"},
+    {"id": "gemini:gemini-3.1-pro-preview", "provider": "gemini", "model": "gemini-3.1-pro-preview", "effort": "low", "latency": "~5.7s", "access": "Google AI Studio · 阿里云隧道", "label": "gemini-3.1-pro-preview（3.1 Pro · low思考 · ~5.7s）"},
 ]
 CHAT_MODEL_MAP = {item["id"]: item for item in CHAT_MODEL_CATALOG}
 AVAILABLE_CHAT_MODELS = tuple(item["id"] for item in CHAT_MODEL_CATALOG)
@@ -76,7 +76,14 @@ LEGACY_MODEL_ALIASES = {
     "qwen3.5-plus": "bailian:qwen3.5-plus",
     "qwen-plus": "bailian:qwen-plus",
 }
-AVAILABLE_VOICE_MODES = ("smart_flagship", "gemini_live_4", "gemini_live_38", "fast_realtime")
+VOICE_MODE_CATALOG = [
+    {"id": "smart_flagship", "label": "多脑旗舰语音（百炼/Gemini 任选）", "latency": "~1.8-2.8s", "uses_chat_model": True},
+    {"id": "gemini_live_4", "label": "Google 隧道实时 · gemini-4-live", "latency": "~1.0-1.4s", "uses_chat_model": False},
+    {"id": "gemini_live_38", "label": "Google 隧道实时 · gemini-3.8-live", "latency": "~0.9-1.3s", "uses_chat_model": False},
+    {"id": "fast_realtime", "label": "阿里百炼直连实时 · qwen3.8-omni", "latency": "~0.8-1.2s", "uses_chat_model": False},
+]
+VOICE_MODE_MAP = {item["id"]: item for item in VOICE_MODE_CATALOG}
+AVAILABLE_VOICE_MODES = tuple(item["id"] for item in VOICE_MODE_CATALOG)
 GEMINI_LIVE_MODE_MODELS = {
     "gemini_live_4": "gemini-4-live",
     "gemini_live_38": "gemini-3.8-live",
@@ -100,14 +107,14 @@ def normalize_chat_model(model_id):
     return m if m in CHAT_MODEL_MAP else CHAT_MODEL
 
 IDLE_TIMEOUT_SEC = float(os.environ.get("MASTERPI_IDLE_TIMEOUT_SEC", "90.0"))
-ECHO_COOLDOWN_SEC = 0.85
-SPEAKER_DRAIN_SEC = 0.25
+ECHO_COOLDOWN_SEC = 1.10
+SPEAKER_DRAIN_SEC = 0.42
 PREBUFFER_BYTES = 14400  # 300ms @ 24kHz mono S16_LE
 MIC_CHUNK_BYTES = 6400   # 200ms @ 16kHz mono S16_LE (5 packets/s, halves Wi-Fi TX contention)
 MAX_HISTORY_TURNS = 16
 MAX_FACTS = 50
-WS_OPEN_TIMEOUT_SEC = 15.0
-WS_HANDSHAKE_TIMEOUT_SEC = 15.0
+WS_OPEN_TIMEOUT_SEC = 20.0
+WS_HANDSHAKE_TIMEOUT_SEC = 18.0
 WS_SEND_TIMEOUT_SEC = 8.0
 WS_CLOSE_TIMEOUT_SEC = 3.0
 MIC_READ_TIMEOUT_SEC = 3.0
@@ -120,7 +127,8 @@ BASE_SYSTEM_PROMPT = (
     "性格活泼亲切、说话简短干脆（默认1句话、不超过25个字，直接说重点，不用列表或符号）。"
     "【重要防误唤醒规则】车上离线唤醒模块的唤醒词是两只猫的名字连读，所以你说话时绝对不要把“茉莉”和“黑茶”连在一起说（不要说“茉莉黑茶”或“茉莉和黑茶”），否则会误触发旁边的离线模块喊“我在”；提到猫时可以说“两只小猫”，或者只单独说其中一个名字。"
     "【工具与精准控制规则】"
-    "1. 底盘控制 move_chassis 支持前进、避障前进、后退、左右横移、原地旋转（单次上限200厘米或1800度即5圈，内置超声波防撞；注意这是底盘限制不是机械臂限制）。如果工具返回轮子被锁定，如实告知主人可喊离线口令“执行动作二十七”或让我帮你解锁。"
+    "1. 底盘控制 move_chassis 支持前进、避障前进、后退、左右横移、原地旋转（单次上限200厘米或1800度即5圈，内置超声波防撞；注意这是底盘限制不是机械臂限制）。"
+    "   如果工具返回轮子被锁定，可告知主人直接让我调用 set_wheel_lock(locked=false) 在线解锁，或喊离线口令“执行动作二十七”解锁；当主人要求锁定/解锁轮子时直接调用 set_wheel_lock。"
     "2. 机械臂支持两类工具："
     "   - control_arm(action, count, speed)：执行招手、点头、摇头、夹子抓抓、跳舞等动作时，必须严格按主人说的次数传 count（如说“点头5下”就传 count=5），按快慢传 speed。"
     "   - move_arm_servos(...)：当主人要求自由控制具体关节/舵机（如“从下往上第2个舵机上下摆动6下”、“大臂抬到最高”、“摄像头往上抬”）时调用。"
@@ -232,6 +240,18 @@ TOOLS = [
         "name": "get_current_time",
         "description": "获取当前准确的日期、星期和时间",
         "parameters": {"type": "object", "properties": {}}
+    },
+    {
+        "type": "function",
+        "name": "set_wheel_lock",
+        "description": "锁定或解锁小车底盘轮子（持久化保存）。主人要求锁轮/解锁轮子、或在地面放好让你解锁时调用。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "locked": {"type": "boolean", "description": "true 表示锁定轮子（安全模式禁动轮），false 表示解锁轮子允许移动"}
+            },
+            "required": ["locked"]
+        }
     },
     {
         "type": "function",
@@ -418,10 +438,41 @@ def remove_memory_fact(keyword):
     return {"ok": True, "removed": removed, "remaining": len(data["facts"])}
 
 
-def build_system_prompt(ctrl):
+def clear_memory_history():
+    data = load_memory()
+    cleared = len(data.get("history", []))
+    data["history"] = []
+    save_memory(data)
+    return {"ok": True, "cleared": cleared}
+
+
+def build_system_prompt(ctrl, active_voice_mode=None, active_model_id=None, channel="小车语音"):
     data = load_memory()
     parts = [BASE_SYSTEM_PROMPT]
-    parts.append("\n【当前硬件实时状态】底盘轮子当前状态：" + ("已锁定（禁止移动）" if ctrl.wheels_locked else "已解锁（可安全移动）"))
+    vm = active_voice_mode or ctrl.state.get("voice_mode", DEFAULT_VOICE_MODE)
+    vm_info = VOICE_MODE_MAP.get(vm, VOICE_MODE_MAP[DEFAULT_VOICE_MODE])
+    cm = normalize_chat_model(active_model_id or ctrl.state.get("chat_model", CHAT_MODEL))
+    cm_info = CHAT_MODEL_MAP[cm]
+
+    if channel == "网页对话" or vm == "smart_flagship":
+        runtime_line = (
+            "当前通道：{}；当前大脑模型：{}（{}，思考强度：{}，参考延迟：{}）；小车语音模式配置：{}。"
+            "若主人询问你现在是什么模型或思考强度多少，必须严格按此真实参数如实回答，绝不编造数字。"
+        ).format(channel, cm_info["model"], cm_info["access"], cm_info.get("effort", "默认"), cm_info.get("latency", ""), vm_info["label"])
+    elif vm in GEMINI_LIVE_MODE_MODELS:
+        runtime_line = (
+            "当前通道：小车原生实时语音；当前模型：{}（Google AI Studio 阿里云隧道 Live API，原生实时低延迟，无独立文本思考强度滑块）。"
+            "若主人询问你现在是什么模型或思考强度多少，必须严格按此真实参数如实回答，绝不编造数字。"
+        ).format(GEMINI_LIVE_MODE_MODELS[vm])
+    else:
+        runtime_line = (
+            "当前通道：小车原生实时语音；当前模型：{}（阿里百炼直连实时 WebSocket，原生实时低延迟）。"
+            "若主人询问你现在是什么模型或思考强度多少，必须严格按此真实参数如实回答，绝不编造数字。"
+        ).format(REALTIME_MODEL)
+
+    parts.append("\n【当前运行身份与硬件实时状态】\n- " + runtime_line)
+    parts.append("- 底盘轮子当前状态：" + ("已锁定（禁止移动，可调用 set_wheel_lock 解锁）" if ctrl.wheels_locked else "已解锁（可安全移动）"))
+    parts.append("- 当前超声波 RGB 灯颜色：" + (ctrl.get_rgb_name() if hasattr(ctrl, "get_rgb_name") else "未知"))
     hass_ctx = HASS.get_prompt_context()
     if hass_ctx:
         parts.append(hass_ctx)
@@ -999,6 +1050,10 @@ def play_local_chime(notes, volume=0.22):
 
 
 class SmoothAudioPlayer:
+    """
+    Sequenced streaming audio player tied directly to global SPEAKER_GATE.
+    Prevents overlapping turns from unmuting the microphone mid-sentence (eliminating self-echo).
+    """
     def __init__(self, loop, on_utterance_done):
         self.loop = loop
         self.on_utterance_done = on_utterance_done
@@ -1007,21 +1062,52 @@ class SmoothAudioPlayer:
         self.aborting = False
         self._proc_lock = threading.Lock()
         self._current_proc = None
+        self._seq_lock = threading.Lock()
+        self._latest_seq = 0
+        self._in_utterance = False
+        self._active_gates = 0
         self.thread = threading.Thread(target=self._worker, daemon=True)
         self.thread.start()
 
+    def _gate_acquire(self):
+        SPEAKER_GATE.begin()
+        self._active_gates += 1
+
+    def _gate_release(self, cooldown=ECHO_COOLDOWN_SEC, drain=SPEAKER_DRAIN_SEC):
+        with self._seq_lock:
+            if self._active_gates <= 0:
+                return
+            self._active_gates -= 1
+        SPEAKER_GATE.end(cooldown=cooldown, drain=drain)
+
     def push(self, pcm_bytes):
-        if not self.closed and pcm_bytes:
-            self.q.put(("data", pcm_bytes))
+        if self.closed or not pcm_bytes:
+            return
+        with self._seq_lock:
+            if not self._in_utterance:
+                self._in_utterance = True
+                self._latest_seq += 1
+                self._gate_acquire()
+            seq = self._latest_seq
+        self.q.put(("data", seq, pcm_bytes))
 
     def end_utterance(self):
-        if not self.closed:
-            self.q.put(("end", None))
+        if self.closed:
+            return
+        with self._seq_lock:
+            if not self._in_utterance:
+                return
+            self._in_utterance = False
+            seq = self._latest_seq
+        self.q.put(("end", seq, None))
+
+    def is_playing_or_pending(self):
+        with self._seq_lock:
+            return self._in_utterance or self._active_gates > 0 or not self.q.empty() or self._current_proc is not None
 
     def stop(self):
         self.closed = True
         self.aborting = True
-        # Drain any queued audio so quit is processed immediately
         while True:
             try:
                 self.q.get_nowait()
@@ -1034,7 +1120,7 @@ class SmoothAudioPlayer:
                 proc.terminate()
             except Exception:
                 pass
-        self.q.put(("quit", None))
+        self.q.put(("quit", 0, None))
         self.thread.join(timeout=2.5)
         with self._proc_lock:
             proc = self._current_proc
@@ -1043,10 +1129,17 @@ class SmoothAudioPlayer:
                 proc.kill()
             except Exception:
                 pass
+        while True:
+            with self._seq_lock:
+                self._in_utterance = False
+                if self._active_gates <= 0:
+                    break
+                self._active_gates -= 1
+            SPEAKER_GATE.end(cooldown=0.25, drain=0.0)
 
     def _spawn_paplay(self):
         proc = subprocess.Popen(
-            ["paplay", "--raw", "--rate=24000", "--channels=1", "--format=s16le", "--latency-msec=200"],
+            ["paplay", "--raw", "--rate=24000", "--channels=1", "--format=s16le", "--latency-msec=160"],
             stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         with self._proc_lock:
@@ -1074,7 +1167,7 @@ class SmoothAudioPlayer:
         proc = None
         prebuf = bytearray()
         while True:
-            kind, payload = self.q.get()
+            kind, seq, payload = self.q.get()
             if kind == "quit":
                 self._finish_proc(proc, wait_timeout=1.5)
                 break
@@ -1103,6 +1196,7 @@ class SmoothAudioPlayer:
                     self._finish_proc(proc, wait_timeout=1.5)
                     proc = None
                     prebuf.clear()
+                    self._gate_release(cooldown=0.25, drain=0.0)
                     continue
                 if proc is None and len(prebuf) > 0:
                     proc = self._spawn_paplay()
@@ -1115,10 +1209,11 @@ class SmoothAudioPlayer:
                 self._finish_proc(proc, wait_timeout=15)
                 proc = None
                 prebuf.clear()
-                # Wait for PulseAudio/USB DAC hardware buffer to fully finish draining before unmuting mic
-                if not self.aborting:
-                    time.sleep(SPEAKER_DRAIN_SEC)
-                if not self.closed:
+                # Hold SPEAKER_GATE through hardware DAC drain + echo cooldown
+                self._gate_release(cooldown=ECHO_COOLDOWN_SEC, drain=SPEAKER_DRAIN_SEC)
+                with self._seq_lock:
+                    is_latest = (seq == self._latest_seq) and (not self._in_utterance) and self._active_gates == 0 and self.q.empty()
+                if not self.closed and is_latest:
                     self.loop.call_soon_threadsafe(self.on_utterance_done)
 
 
@@ -1197,7 +1292,7 @@ async def run_conversation_session(ctrl, api_key, stop_event, greet_text=None, b
             "type": "session.update",
             "session": {
                 "modalities": ["text", "audio"],
-                "instructions": build_system_prompt(ctrl),
+                "instructions": build_system_prompt(ctrl, active_voice_mode="fast_realtime", channel="小车实时语音"),
                 "voice": VOICE,
                 "input_audio_format": "pcm16",
                 "output_audio_format": "pcm16",
@@ -1419,6 +1514,12 @@ async def run_conversation_session(ctrl, api_key, stop_event, greet_text=None, b
                                 result = await loop.run_in_executor(None, get_robot_status, ctrl)
                             elif name == "get_current_time":
                                 result = get_current_time()
+                            elif name == "set_wheel_lock":
+                                locked = bool(args.get("locked", False))
+                                await loop.run_in_executor(None, ctrl.set_wheels_locked, locked)
+                                await loop.run_in_executor(None, ctrl.flash_rgb, 255 if locked else 0, 0 if locked else 255, 0, 2)
+                                EVENT_HUB.publish("status", {"wheels_locked": locked})
+                                result = {"ok": True, "wheels_locked": locked}
                             elif name == "set_led_color":
                                 cmap = {
                                     "red": (255, 0, 0), "green": (0, 255, 0), "blue": (0, 0, 255),
@@ -1635,6 +1736,12 @@ def execute_tool_sync(ctrl, api_key, name, args):
         return get_robot_status(ctrl)
     elif name == "get_current_time":
         return get_current_time()
+    elif name == "set_wheel_lock":
+        locked = bool(args.get("locked", False))
+        ctrl.set_wheels_locked(locked)
+        ctrl.flash_rgb(255 if locked else 0, 0 if locked else 255, 0, times=2)
+        EVENT_HUB.publish("status", {"wheels_locked": locked})
+        return {"ok": True, "wheels_locked": locked}
     elif name == "set_led_color":
         cmap = {
             "red": (255, 0, 0), "green": (0, 255, 0), "blue": (0, 0, 255),
@@ -2094,7 +2201,10 @@ async def run_smart_flagship_session(ctrl, api_key, stop_event, greet_text=None,
         )
 
     log("Starting SMART_FLAGSHIP session (brain={}) ...".format(model_name))
-    session_messages = [{"role": "system", "content": build_system_prompt(ctrl)}]
+    session_messages = [{
+        "role": "system",
+        "content": build_system_prompt(ctrl, active_voice_mode="smart_flagship", active_model_id=model_name, channel="小车语音"),
+    }]
     mic_proc = None
     idle_exit = False
 
@@ -2222,9 +2332,14 @@ async def run_smart_flagship_session(ctrl, api_key, stop_event, greet_text=None,
                     append_history("user", transcript)
                     EVENT_HUB.publish("user", {"text": transcript, "source": "小车旗舰麦"})
 
-                    # Refresh system prompt (latest HASS roster & wheel lock) and keep recent turns
+                    # Refresh system prompt (latest HASS roster, model & wheel lock) and keep recent turns
                     model_name = bridge.get_chat_model() if bridge else CHAT_MODEL
-                    session_messages[0] = {"role": "system", "content": build_system_prompt(ctrl)}
+                    session_messages[0] = {
+                        "role": "system",
+                        "content": build_system_prompt(
+                            ctrl, active_voice_mode="smart_flagship", active_model_id=model_name, channel="小车语音"
+                        ),
+                    }
                     session_messages.append({"role": "user", "content": transcript})
                     if len(session_messages) > 21:
                         session_messages = [session_messages[0]] + session_messages[-20:]
@@ -2242,15 +2357,16 @@ async def run_smart_flagship_session(ctrl, api_key, stop_event, greet_text=None,
                         reply_text = "网络有点卡，我没连上大脑，请再说一次。"
                         want_end = False
                         speaker.push_sentence(reply_text)
+                    t_llm = time.time() - t_turn - t_asr
 
-                    first_audio_dt = (speaker.first_audio_ts - t_turn) if speaker.first_audio_ts else -1.0
-                    log("AI ({} | asr={:.2f}s first_audio={:.2f}s): {}".format(
-                        model_name, t_asr, first_audio_dt, reply_text
-                    ))
                     append_history("assistant", reply_text)
                     EVENT_HUB.publish("ai", {"text": reply_text})
 
                     await loop.run_in_executor(None, speaker.finish)
+                    first_audio_dt = (speaker.first_audio_ts - t_turn) if speaker.first_audio_ts else -1.0
+                    log("AI ({} | asr={:.2f}s llm={:.2f}s first_audio={:.2f}s): {}".format(
+                        model_name, t_asr, t_llm, first_audio_dt, reply_text
+                    ))
                     last_activity = time.time()
 
                     if want_end:
@@ -2416,14 +2532,15 @@ async def run_gemini_live_session(ctrl, dashscope_key, live_model, stop_event, g
                 ssl=ssl_ctx,
                 open_timeout=WS_OPEN_TIMEOUT_SEC,
                 close_timeout=WS_CLOSE_TIMEOUT_SEC,
-                ping_interval=20,
-                ping_timeout=20,
+                ping_interval=30,
+                ping_timeout=45,
                 max_size=4 * 1024 * 1024,
             ),
             timeout=WS_OPEN_TIMEOUT_SEC + 5.0,
         )
         raw_sock = None  # Owned by ws now
 
+        live_mode_id = "gemini_live_4" if live_model == "gemini-4-live" else "gemini_live_38"
         setup_msg = {
             "setup": {
                 "model": "models/" + live_model,
@@ -2433,7 +2550,9 @@ async def run_gemini_live_session(ctrl, dashscope_key, live_model, stop_event, g
                         "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": GEMINI_LIVE_VOICE}}
                     },
                 },
-                "systemInstruction": {"parts": [{"text": build_system_prompt(ctrl)}]},
+                "systemInstruction": {
+                    "parts": [{"text": build_system_prompt(ctrl, active_voice_mode=live_mode_id, channel="小车原生实时语音")}]
+                },
                 "inputAudioTranscription": {},
                 "outputAudioTranscription": {},
                 "tools": build_gemini_live_tools(),
@@ -2475,6 +2594,7 @@ async def run_gemini_live_session(ctrl, dashscope_key, live_model, stop_event, g
         async def mic_task():
             chunk_bytes = MIC_CHUNK_BYTES
             stalled_reads = 0
+            was_sending = False
             while not stop_event.is_set() and not state["force_exit"]:
                 try:
                     data = await asyncio.wait_for(mic_proc.stdout.readexactly(chunk_bytes), timeout=MIC_READ_TIMEOUT_SEC)
@@ -2495,15 +2615,22 @@ async def run_gemini_live_session(ctrl, dashscope_key, live_model, stop_event, g
                 if not data:
                     break
                 now = time.time()
-                if (
+                muted = (
                     state["is_speaking"]
                     or state["in_tool"]
                     or state["pending_tool_reply"]
                     or state["want_end"]
                     or now < state["mute_until"]
                     or SPEAKER_GATE.is_muted()
-                ):
+                    or player.is_playing_or_pending()
+                )
+                if muted:
+                    if was_sending:
+                        was_sending = False
+                        # Explicitly flush server-side audio stream so no speaker echo tail leaks into next turn
+                        await safe_send({"realtimeInput": {"audioStreamEnd": True}})
                     continue
+                was_sending = True
                 ok = await safe_send({
                     "realtimeInput": {
                         "audio": {
@@ -2869,6 +2996,7 @@ class RuntimeBridge:
         st["voice_mode"] = self.get_voice_mode()
         st["chat_model"] = self.get_chat_model()
         st["available_voice_modes"] = list(AVAILABLE_VOICE_MODES)
+        st["voice_mode_catalog"] = VOICE_MODE_CATALOG
         st["available_chat_models"] = list(AVAILABLE_CHAT_MODELS)
         st["chat_model_catalog"] = CHAT_MODEL_CATALOG
         st["uptime_sec"] = int(time.time() - self.started_at)
@@ -2891,6 +3019,11 @@ class RuntimeBridge:
     def remove_fact(self, keyword):
         res = remove_memory_fact(keyword)
         log("WEB_MEMORY_DEL: " + str(res))
+        return res
+
+    def clear_history(self):
+        res = clear_memory_history()
+        log("WEB_HISTORY_CLEAR: " + str(res))
         return res
 
     def get_recent_logs(self, limit=120):
@@ -2930,7 +3063,15 @@ class RuntimeBridge:
 
                 t0 = time.time()
                 messages = [
-                    {"role": "system", "content": build_system_prompt(self.ctrl)},
+                    {
+                        "role": "system",
+                        "content": build_system_prompt(
+                            self.ctrl,
+                            active_voice_mode=self.get_voice_mode(),
+                            active_model_id=model_name,
+                            channel="网页对话",
+                        ),
+                    },
                     {"role": "user", "content": text},
                 ]
                 reply_text, tool_trace, _ = call_flagship_turn(
@@ -3007,7 +3148,7 @@ async def main():
 
     if args.direct:
         api_key = load_api_key()
-        log("READY_DIRECT_V7.2 starting online conversation immediately (mode={}, model={})".format(
+        log("READY_DIRECT_V7.3 starting online conversation immediately (mode={}, model={})".format(
             bridge.get_voice_mode(), bridge.get_chat_model()
         ))
         await run_voice_session_router(
@@ -3019,7 +3160,7 @@ async def main():
         return
 
     g_ok = bool(load_gemini_config().get("api_key")) and check_gemini_tunnel()
-    log("READY_DUALMODE_V7.2 standby (Web :{} / HTTPS :{} | HASS={} | GeminiTunnel={} | voice={} | brain={} | idle={:.0f}s)".format(
+    log("READY_DUALMODE_V7.3 standby (Web :{} / HTTPS :{} | HASS={} | GeminiTunnel={} | voice={} | brain={} | idle={:.0f}s)".format(
         WEB_HTTP_PORT, WEB_HTTPS_PORT,
         "ON" if HASS.is_configured() else "OFF",
         "ON" if g_ok else "OFF",
